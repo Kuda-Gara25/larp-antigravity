@@ -233,8 +233,20 @@ fn better() -> Option<u64> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
     Fast,
+    Hard,
     Title,
     Free,
+}
+
+impl Mode {
+    fn telemetry_code(self) -> u64 {
+        match self {
+            Self::Fast => 1,
+            Self::Hard => 2,
+            Self::Title => 3,
+            Self::Free => 4,
+        }
+    }
 }
 
 /// The mode, read when first asked ([`start`]).
@@ -249,10 +261,11 @@ fn mode() -> Mode {
     })
 }
 
-/// `LARP_CORES` (`fast`, `title` or `free`), as [`larp_core::switch::word`]
+/// `LARP_CORES` (`fast`, `hard`, `title` or `free`), as [`larp_core::switch::word`]
 /// reads it: anything else is [`Mode::Fast`].
 fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
-    match larp_core::switch::word_in("LARP_CORES", value, &["fast", "title", "free"]) {
+    match larp_core::switch::word_in("LARP_CORES", value, &["fast", "hard", "title", "free"]) {
+        Some("hard") => Mode::Hard,
         Some("title") => Mode::Title,
         Some("free") => Mode::Free,
         _ => Mode::Fast,
@@ -276,7 +289,11 @@ pub fn start() {
 /// otherwise none, and nothing is bound.
 fn bound_to() -> Option<usize> {
     static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+    *BOUND.get_or_init(|| {
+        let m = mode();
+        larp_gpu::telemetry::record_placement(m.telemetry_code(), 0, 0);
+        if matches!(m, Mode::Fast | Mode::Hard) { chosen() } else { None }
+    })
 }
 
 fn chosen() -> Option<usize> {
@@ -320,10 +337,45 @@ enum Side {
 /// Threads bound so far: the title's, the layer's frame threads; and binds
 /// the host refused.
 static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static SOFT_FALLBACK_WARNED: AtomicU64 = AtomicU64::new(0);
 
-/// Binds `thread` to [`bound_to`]'s processors, if any.
+type SoftCpuSetFn = extern "system" fn(*mut c_void, *const GroupAffinity, u16) -> i32;
+
+fn soft_cpuset_fn() -> Option<SoftCpuSetFn> {
+    static SOFT: OnceLock<Option<SoftCpuSetFn>> = OnceLock::new();
+    *SOFT.get_or_init(|| {
+        crate::host::function("kernel32.dll", "SetThreadSelectedCpuSetMasks").map(|addr| {
+            // SAFETY: kernel32!SetThreadSelectedCpuSetMasks has this signature.
+            unsafe { std::mem::transmute::<usize, SoftCpuSetFn>(addr) }
+        })
+    })
+}
+
+/// Binds `thread` to [`bound_to`]'s processors, using soft CPU-set preference
+/// in `Mode::Fast` (`SetThreadSelectedCpuSetMasks`) with fallback to hard
+/// `SetThreadAffinityMask` when unavailable or in `Mode::Hard`.
 fn bind(thread: *mut c_void, side: Side) {
     let Some(mask) = bound_to() else { return };
+    if mode() == Mode::Fast {
+        if let Some(set_soft) = soft_cpuset_fn() {
+            let affinity = GroupAffinity {
+                mask,
+                group: 0,
+                reserved: [0; 3],
+            };
+            if set_soft(thread, &affinity, 1) != 0 {
+                BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
+                larp_gpu::telemetry::record_placement(Mode::Fast.telemetry_code(), 1, 0);
+                return;
+            }
+        }
+        if SOFT_FALLBACK_WARNED.swap(1, Relaxed) == 0 {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                "thread placement: SetThreadSelectedCpuSetMasks unavailable or refused; falling back to SetThreadAffinityMask"
+            );
+        }
+    }
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
         if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
@@ -335,6 +387,7 @@ fn bind(thread: *mut c_void, side: Side) {
         return;
     }
     BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
+    larp_gpu::telemetry::record_placement(mode().telemetry_code(), 0, 1);
 }
 
 fn current_thread() -> *mut c_void {

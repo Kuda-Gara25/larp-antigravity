@@ -48,7 +48,7 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 21] = [
+const RUNTIME_ONLY: [&str; 24] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -70,6 +70,9 @@ const RUNTIME_ONLY: [&str; 21] = [
     "LARP_COPY_MEMO",
     "LARP_DESC_DIRTY_CACHE",
     "LARP_ASYNC_COMPUTE",
+    "LARP_CORES",
+    "LARP_TELEMETRY_ECOQOS",
+    "LARP_SENDPREP_PARTS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -606,7 +609,8 @@ mod tests {
             "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
-            "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_SETTLE_AT_PRESENT", "larp_log", "PATH", "LARPX",
+            "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_SETTLE_AT_PRESENT", "LARP_CORES",
+            "LARP_TELEMETRY_ECOQOS", "LARP_SENDPREP_PARTS", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
@@ -625,6 +629,23 @@ mod tests {
             recording.env.extend(blob_env([(OsString::from("LARP_SETTLE_AT_PRESENT"), OsString::from(value))].into_iter()));
             let entries = decode(&bytes, &recording.identity())
                 .unwrap_or_else(|| panic!("LARP_SETTLE_AT_PRESENT={value} invalidated the manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        }
+    }
+
+    #[test]
+    fn toggling_v07_knobs_reuses_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for (key, value) in [
+            ("LARP_CORES", "hard"),
+            ("LARP_TELEMETRY_ECOQOS", "0"),
+            ("LARP_SENDPREP_PARTS", "3"),
+        ] {
+            let mut recording = base.clone();
+            recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            let entries = decode(&bytes, &recording.identity())
+                .unwrap_or_else(|| panic!("{key}={value} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
         }
     }

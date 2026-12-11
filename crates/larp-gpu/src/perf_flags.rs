@@ -139,9 +139,43 @@ pub(crate) fn gpu_upload_budget_bytes(card_budget_bytes: Option<u64>) -> u64 {
     parse_gpu_upload_budget_mb(env_val, card_budget_bytes)
 }
 
+/// Adaptive or explicit group count for `sendprep::plan_bounds` (`LARP_SENDPREP_PARTS`):
+/// unset/`auto` picks `1` below weight 96, `2` for `96..512`, and `3` for `>= 512`;
+/// `1`/`off`/`false` disables splitting; numeric `2..=8` forces that group target.
+pub(crate) fn parse_sendprep_parts(env_val: Option<&str>, total_weight: u64) -> usize {
+    if let Some(raw) = env_val.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw.eq_ignore_ascii_case("off")
+            || raw.eq_ignore_ascii_case("false")
+            || raw.eq_ignore_ascii_case("no")
+        {
+            return 1;
+        }
+        if let Ok(n) = raw.parse::<usize>() {
+            return n.clamp(1, 8);
+        }
+    }
+    if total_weight < 96 {
+        1
+    } else if total_weight < 512 {
+        2
+    } else {
+        3
+    }
+}
+
+/// Cached target group count for `sendprep` (`LARP_SENDPREP_PARTS`).
+#[inline]
+pub(crate) fn sendprep_parts(total_weight: u64) -> usize {
+    static ENV_OVERRIDE: OnceLock<Option<String>> = OnceLock::new();
+    let env_val = ENV_OVERRIDE
+        .get_or_init(|| std::env::var("LARP_SENDPREP_PARTS").ok())
+        .as_deref();
+    parse_sendprep_parts(env_val, total_weight)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{flag_on, parse_gpu_upload_budget_mb};
+    use super::{flag_on, parse_gpu_upload_budget_mb, parse_sendprep_parts};
     use std::ffi::OsStr;
 
     #[test]
@@ -170,5 +204,17 @@ mod tests {
         assert_eq!(parse_gpu_upload_budget_mb(Some(" 96 "), Some(6400 << 20)), 96 << 20);
         assert_eq!(parse_gpu_upload_budget_mb(Some("0"), Some(12 << 30)), 0);
         assert_eq!(parse_gpu_upload_budget_mb(Some("4096"), Some(12 << 30)), 1024 << 20);
+    }
+
+    #[test]
+    fn sendprep_parts_scales_adaptively_and_respects_override() {
+        assert_eq!(parse_sendprep_parts(None, 80), 1);
+        assert_eq!(parse_sendprep_parts(None, 160), 2);
+        assert_eq!(parse_sendprep_parts(None, 512), 3);
+        assert_eq!(parse_sendprep_parts(Some("auto"), 700), 3);
+        assert_eq!(parse_sendprep_parts(Some("off"), 700), 1);
+        assert_eq!(parse_sendprep_parts(Some("1"), 700), 1);
+        assert_eq!(parse_sendprep_parts(Some(" 4 "), 200), 4);
+        assert_eq!(parse_sendprep_parts(Some("16"), 200), 8);
     }
 }

@@ -16,7 +16,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const BUILD_LABEL: &str = "Larp-Antigravity-0.6.0";
+const BUILD_LABEL: &str = "Larp-Antigravity-0.7.0-rc1";
 const STUTTER_THRESHOLD_US: u32 = 50_000;
 const MAX_INTERVAL_HISTORY: usize = 120_000;
 const MAX_HOTSPOT_ENTRIES: usize = 256;
@@ -30,6 +30,9 @@ static BVH_INSTANCES: AtomicU64 = AtomicU64::new(0);
 static AUDIO_UNDERRUNS: AtomicU64 = AtomicU64::new(0);
 static DSTORAGE_SERVED_BYTES: AtomicU64 = AtomicU64::new(0);
 static DSTORAGE_SERVED_HITS: AtomicU64 = AtomicU64::new(0);
+static PLACEMENT_MODE: AtomicU64 = AtomicU64::new(0);
+static SOFT_CPUSET_BINDS: AtomicU64 = AtomicU64::new(0);
+static HARD_AFFINITY_BINDS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 struct HotspotEntry {
@@ -70,6 +73,34 @@ pub fn record_audio_underrun() {
 pub fn record_dstorage_served(bytes: u64) {
     DSTORAGE_SERVED_HITS.fetch_add(1, Relaxed);
     DSTORAGE_SERVED_BYTES.fetch_add(bytes, Relaxed);
+}
+
+/// Records active thread placement mode (`1`=fast_soft, `2`=hard, `3`=title, `4`=free)
+/// and incremental soft CPU-set / hard affinity bind counts from `larp-hle`.
+pub fn record_placement(mode_code: u64, soft_binds: u64, hard_binds: u64) {
+    if mode_code != 0 {
+        PLACEMENT_MODE.store(mode_code, Relaxed);
+    }
+    if soft_binds != 0 {
+        SOFT_CPUSET_BINDS.fetch_add(soft_binds, Relaxed);
+    }
+    if hard_binds != 0 {
+        HARD_AFFINITY_BINDS.fetch_add(hard_binds, Relaxed);
+    }
+}
+
+pub(crate) fn placement_mode_name() -> &'static str {
+    match PLACEMENT_MODE.load(Relaxed) {
+        1 => "fast_soft",
+        2 => "hard",
+        3 => "title",
+        4 => "free",
+        _ => "unset",
+    }
+}
+
+pub(crate) fn placement_bind_counts() -> (u64, u64) {
+    (SOFT_CPUSET_BINDS.load(Relaxed), HARD_AFFINITY_BINDS.load(Relaxed))
 }
 
 /// Records a pipeline creation/load hotspot for the end-of-session Top-10 summary.
@@ -335,6 +366,10 @@ impl SessionState {
         let indirect_sig_hits = crate::draw::wave2_indirect_sig_hits();
         let (licm_hoisted, fast_math_simplified) = larp_shader::emit::opt_stats();
         let fast_shader_math = larp_shader::emit::fast_shader_math();
+        let placement_mode = placement_mode_name();
+        let (soft_cpuset_binds, hard_affinity_binds) = placement_bind_counts();
+        let (sendprep_splits, sendprep_groups) = crate::host::sendprep::wave1_stats();
+        let telemetry_ecoqos = telemetry_ecoqos_enabled();
 
         let hs = top_hotspots(10);
         let hs_items: Vec<String> = hs
@@ -385,6 +420,7 @@ impl SessionState {
                 "  \"v06_wave1\": {{\"sparse_adaptive_unmaps\":{},\"sparse_thrash_saved\":{},\"gpu_upload_promoted\":{},\"gpu_upload_fallbacks\":{},\"gpu_upload_live_mb\":{},\"barriers_coalesced\":{}}},\n",
                 "  \"v06_wave2\": {{\"copy_memo_hits\":{},\"copy_memo_misses\":{},\"layout_cache_hits\":{},\"layout_cache_misses\":{},\"indirect_sig_hits\":{}}},\n",
                 "  \"v06_wave3\": {{\"licm_hoisted\":{},\"fast_math_simplified\":{},\"fast_shader_math\":{},\"rt_skip_procedural_sites\":{}}},\n",
+                "  \"v07_wave1\": {{\"placement_mode\":\"{}\",\"soft_cpuset_binds\":{},\"hard_affinity_binds\":{},\"sendprep_splits\":{},\"sendprep_groups\":{},\"telemetry_ecoqos\":{}}},\n",
                 "  \"capabilities\": {},\n",
                 "  \"top_hotspot_pipelines\": [{}]\n",
                 "}}\n"
@@ -438,6 +474,12 @@ impl SessionState {
             fast_math_simplified,
             fast_shader_math,
             254u32,
+            placement_mode,
+            soft_cpuset_binds,
+            hard_affinity_binds,
+            sendprep_splits,
+            sendprep_groups,
+            telemetry_ecoqos,
             caps_json,
             hs_items.join(","),
         )
@@ -577,6 +619,50 @@ fn write_summary(dir: &Path, state: &SessionState) {
     }
 }
 
+fn telemetry_ecoqos_enabled() -> bool {
+    !matches!(
+        std::env::var("LARP_TELEMETRY_ECOQOS")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+#[cfg(windows)]
+fn apply_telemetry_ecoqos() {
+    if !telemetry_ecoqos_enabled() {
+        return;
+    }
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
+        ThreadPowerThrottling,
+    };
+    let state = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+    };
+    // SAFETY: `GetCurrentThread()` and `state` match Win32 `ThreadPowerThrottling`.
+    let ok = unsafe {
+        SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            (&raw const state).cast(),
+            size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+        )
+    };
+    if ok == 0 {
+        tracing::debug!(error = %std::io::Error::last_os_error(), "telemetry: EcoQoS hint not applied");
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_telemetry_ecoqos() {}
+
 fn sender() -> Option<&'static SyncSender<TelemetryEvent>> {
     if cfg!(test) {
         return None;
@@ -592,6 +678,7 @@ fn sender() -> Option<&'static SyncSender<TelemetryEvent>> {
         let (tx, rx) = mpsc::sync_channel::<TelemetryEvent>(2048);
         let dir_for_thread = dir.clone();
         let spawn = thread::Builder::new().name("larp-telemetry".into()).spawn(move || {
+            apply_telemetry_ecoqos();
             let mut writer = BufWriter::with_capacity(16 * 1024, file);
             let mut state = SessionState::new();
             let mut io_sampler = IoSampler::new();
@@ -628,7 +715,7 @@ fn sender() -> Option<&'static SyncSender<TelemetryEvent>> {
         });
         match spawn {
             Ok(_) => {
-                tracing::info!(dir = %dir.display(), build = BUILD_LABEL, "telemetry v0.5: active (NVML + I/O + 8 profilers)");
+                tracing::info!(dir = %dir.display(), build = BUILD_LABEL, "telemetry v0.7: active (NVML + I/O + 8 profilers + EcoQoS)");
                 Some(tx)
             }
             Err(_) => None,
@@ -697,11 +784,12 @@ mod tests {
         });
         record_bvh_build(120, false, true);
         record_bvh_build(40, false, false);
+        record_placement(1, 3, 0);
         record_pipeline_hotspot("deadbeef1234", "compute", 14_200, false);
         st.push_periodic(&sample, nvml, 48.5);
         let line = format_periodic_line(1_700_000_000_000, &sample, nvml, 48.5);
         assert!(line.contains("\"kind\":\"sample\""));
-        assert!(line.contains("\"build\":\"Larp-Antigravity-0.6.0\""));
+        assert!(line.contains("\"build\":\"Larp-Antigravity-0.7.0-rc1\""));
         assert!(line.contains("\"gpu_temp_c\":74"));
         assert!(line.contains("\"gpu_power_w\":95.2"));
         assert!(line.contains("\"io_mb_s\":48.5"));
@@ -717,6 +805,13 @@ mod tests {
         assert!(summary.contains("\"v06_wave1\": {"));
         assert!(summary.contains("\"v06_wave2\": {"));
         assert!(summary.contains("\"v06_wave3\": {"));
+        assert!(summary.contains("\"v07_wave1\": {"));
+        assert!(summary.contains("\"placement_mode\":\"fast_soft\""));
+        assert!(summary.contains("\"soft_cpuset_binds\":"));
+        assert!(summary.contains("\"hard_affinity_binds\":"));
+        assert!(summary.contains("\"sendprep_splits\":"));
+        assert!(summary.contains("\"sendprep_groups\":"));
+        assert!(summary.contains("\"telemetry_ecoqos\":"));
         assert!(summary.contains("\"top_hotspot_pipelines\": [{\"name\":\"deadbeef1234\""));
     }
 }

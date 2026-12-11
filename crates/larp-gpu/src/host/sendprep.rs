@@ -21,13 +21,25 @@
 
 use crate::object::This;
 
-/// Number of target groups for a large submission (2 groups -> single cut at 50%
-/// weight, balancing CPU/GPU overlap against per-group pre-submission overhead).
-const PARTS: usize = 2;
+/// Maximum target groups for a single heavy submission.
+const MAX_PARTS: usize = 8;
 /// Minimum total submission weight before splitting is worthwhile.
 const MIN_WEIGHT: u64 = 96;
 /// Maximum failed cut checks before sending the remainder as one group.
 const MAX_TRIES: usize = 4;
+
+static SENDPREP_SPLITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SENDPREP_GROUPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Returns `(adaptive_splits_triggered, total_groups_dispatched_when_split)` for telemetry.
+pub(crate) fn wave1_stats() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (SENDPREP_SPLITS.load(Relaxed), SENDPREP_GROUPS.load(Relaxed))
+}
+
+fn target_parts(total_weight: u64) -> usize {
+    crate::perf_flags::sendprep_parts(total_weight)
+}
 
 const K_REFRESH: u8 = 0;
 const K_COPY: u8 = 1;
@@ -198,7 +210,15 @@ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
     if total < MIN_WEIGHT {
         return vec![0, n];
     }
-    let targets: [u64; PARTS - 1] = [total >> 1];
+    let parts = target_parts(total).min(n).min(MAX_PARTS);
+    if parts < 2 {
+        return vec![0, n];
+    }
+    let mut target_buf = [0u64; MAX_PARTS - 1];
+    for (k, slot) in target_buf[..parts - 1].iter_mut().enumerate() {
+        *slot = total.saturating_mul((k + 1) as u64) / parts as u64;
+    }
+    let targets = &target_buf[..parts - 1];
     let mut bounds = vec![0];
     let mut t = 0;
     let mut weight = 0u64;
@@ -242,6 +262,11 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
         let sums: Vec<Summary> = hosts.iter().map(|h| summary(h, Some((&written, &by_copy)))).collect();
         plan_bounds(&sums)
     };
+    if bounds.len() > 2 {
+        use std::sync::atomic::Ordering::Relaxed;
+        SENDPREP_SPLITS.fetch_add(1, Relaxed);
+        SENDPREP_GROUPS.fetch_add((bounds.len() - 1) as u64, Relaxed);
+    }
     for pair in bounds.windows(2) {
         let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]]);
         host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
@@ -301,5 +326,14 @@ mod tests {
         sums4[0].non_carded_refreshes.push(0xCCC);
         sums4[3].non_carded_refreshes.push(0xCCC);
         assert_eq!(plan_bounds(&sums4), vec![0, 4]);
+    }
+
+    #[test]
+    fn splits_very_heavy_lists_into_three_groups_adaptively() {
+        let sums: Vec<Summary> = (0..12)
+            .map(|_| Summary { weight: 50, ..Default::default() })
+            .collect();
+        let bounds = plan_bounds(&sums);
+        assert_eq!(bounds, vec![0, 4, 8, 12]);
     }
 }
