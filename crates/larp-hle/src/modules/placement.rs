@@ -317,7 +317,15 @@ fn chosen() -> Option<usize> {
         );
         return None;
     }
+    let method = if mode() == Mode::Fast && soft_cpuset_fn().is_some() {
+        "SetThreadSelectedCpuSetMasks"
+    } else {
+        "SetThreadAffinityMask"
+    };
+    let mode_name = if mode() == Mode::Hard { "hard" } else { "fast" };
     tracing::info!(
+        mode = mode_name,
+        method,
         bound = listed(wanted),
         free = listed(allowed as u64),
         "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
@@ -357,23 +365,32 @@ fn soft_cpuset_fn() -> Option<SoftCpuSetFn> {
 fn bind(thread: *mut c_void, side: Side) {
     let Some(mask) = bound_to() else { return };
     if mode() == Mode::Fast {
-        if let Some(set_soft) = soft_cpuset_fn() {
-            let affinity = GroupAffinity {
-                mask,
-                group: 0,
-                reserved: [0; 3],
-            };
-            if set_soft(thread, &affinity, 1) != 0 {
-                BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
-                larp_gpu::telemetry::record_placement(Mode::Fast.telemetry_code(), 1, 0);
-                return;
+        match soft_cpuset_fn() {
+            Some(set_soft) => {
+                let affinity = GroupAffinity {
+                    mask,
+                    group: 0,
+                    reserved: [0; 3],
+                };
+                if set_soft(thread, &affinity, 1) != 0 {
+                    BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
+                    larp_gpu::telemetry::record_placement(Mode::Fast.telemetry_code(), 1, 0);
+                    return;
+                }
+                if SOFT_FALLBACK_WARNED.swap(1, Relaxed) == 0 {
+                    tracing::warn!(
+                        error = %std::io::Error::last_os_error(),
+                        "thread placement: SetThreadSelectedCpuSetMasks refused; falling back to SetThreadAffinityMask"
+                    );
+                }
             }
-        }
-        if SOFT_FALLBACK_WARNED.swap(1, Relaxed) == 0 {
-            tracing::warn!(
-                error = %std::io::Error::last_os_error(),
-                "thread placement: SetThreadSelectedCpuSetMasks unavailable or refused; falling back to SetThreadAffinityMask"
-            );
+            None => {
+                if SOFT_FALLBACK_WARNED.swap(1, Relaxed) == 0 {
+                    tracing::warn!(
+                        "thread placement: SetThreadSelectedCpuSetMasks unavailable on host; falling back to SetThreadAffinityMask"
+                    );
+                }
+            }
         }
     }
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
@@ -609,10 +626,42 @@ mod tests {
         let mode = |v: &str| parse_mode(Some(OsStr::new(v)));
         assert_eq!(parse_mode(None), Mode::Fast, "unset");
         assert_eq!(mode("fast"), Mode::Fast);
+        assert_eq!(mode("hard"), Mode::Hard);
+        assert_eq!(mode("HARD"), Mode::Hard);
         assert_eq!(mode("title"), Mode::Title);
         assert_eq!(mode("free"), Mode::Free);
         assert_eq!(mode("FREE"), Mode::Free);
         assert_eq!(mode(" Title\r"), Mode::Title);
+    }
+
+    #[test]
+    fn group_affinity_from_pcore_mask_preserves_zero_group_and_reserved() {
+        let affinity = super::GroupAffinity {
+            mask: 0x0FFF,
+            group: 0,
+            reserved: [0; 3],
+        };
+        assert_eq!(affinity.mask, 0x0FFF);
+        assert_eq!(affinity.group, 0);
+        assert_eq!(affinity.reserved, [0, 0, 0]);
+    }
+
+    #[test]
+    fn soft_cpuset_masks_succeeds_on_spawned_thread_when_supported() {
+        let Some(set_soft) = super::soft_cpuset_fn() else {
+            return;
+        };
+        let ok = std::thread::spawn(move || {
+            let affinity = super::GroupAffinity {
+                mask: 0x0001,
+                group: 0,
+                reserved: [0; 3],
+            };
+            set_soft(super::current_thread(), &affinity, 1) != 0
+        })
+        .join()
+        .expect("spawned thread joined");
+        assert!(ok, "SetThreadSelectedCpuSetMasks failed on spawned test thread");
     }
 
     #[test]
