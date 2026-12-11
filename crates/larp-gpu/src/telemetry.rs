@@ -16,7 +16,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const BUILD_LABEL: &str = "Larp-Antigravity-0.7.0-rc2";
+const BUILD_LABEL: &str = "Larp-Antigravity-0.7.0";
 const STUTTER_THRESHOLD_US: u32 = 50_000;
 const MAX_INTERVAL_HISTORY: usize = 120_000;
 const MAX_HOTSPOT_ENTRIES: usize = 256;
@@ -462,6 +462,9 @@ impl SessionState {
         let indirect_sig_hits = crate::draw::wave2_indirect_sig_hits();
         let (licm_hoisted, fast_math_simplified) = larp_shader::emit::opt_stats();
         let fast_shader_math = larp_shader::emit::fast_shader_math();
+        let remat_moved = larp_shader::emit::remat_moved();
+        let (native_f16_converted, vec_loads_coalesced) = larp_shader::emit::phase3_stats();
+        let native_f16 = larp_shader::emit::native_f16_enabled();
         let placement_mode = placement_mode_name();
         let (soft_cpuset_binds, hard_affinity_binds) = placement_bind_counts();
         let (sendprep_splits, sendprep_groups) = crate::host::sendprep::wave1_stats();
@@ -536,6 +539,7 @@ impl SessionState {
                 "  \"v06_wave3\": {{\"licm_hoisted\":{},\"fast_math_simplified\":{},\"fast_shader_math\":{},\"rt_skip_procedural_sites\":{}}},\n",
                 "  \"v07_wave1\": {{\"placement_mode\":\"{}\",\"soft_cpuset_binds\":{},\"hard_affinity_binds\":{},\"sendprep_splits\":{},\"sendprep_groups\":{},\"telemetry_ecoqos\":{}}},\n",
                 "  \"v07_wave2\": {{\"shader_replace_usable\":{},\"shader_replace_applied\":{},\"shader_replace_refused\":{},\"foliage_6539_loaded\":{},\"foliage_64ea_loaded\":{},\"foliage_6539_applied\":{},\"foliage_64ea_applied\":{},\"depth_twin_eligible\":{},\"depth_twin_materialized\":{},\"depth_twin_saved_mb\":{:.1}}},\n",
+                "  \"v07_wave3\": {{\"native_f16\":{},\"native_f16_ops\":{},\"remat_moved\":{},\"vec_loads_coalesced\":{}}},\n",
                 "  \"stall_breakdown\": {{\"pipeline_wait\":{},\"vram_spill\":{},\"frame_stall\":{}}},\n",
                 "  \"draw_buckets\": {{\"light\":{},\"medium\":{},\"dense\":{},\"extreme\":{}}},\n",
                 "  \"active_config\": {{\"rr_active\":{},\"upscaler\":\"{}\",\"upscaler_scale\":\"{}\",\"frame_gen\":\"{}\",\"resolution\":\"{}\",\"view_heap_limit\":{}}},\n",
@@ -608,6 +612,10 @@ impl SessionState {
             dt_eligible,
             dt_materialized,
             dt_saved_mb,
+            native_f16,
+            native_f16_converted,
+            remat_moved,
+            vec_loads_coalesced,
             self.total_pipeline_waits,
             self.total_vram_spills,
             self.total_frame_stalls,
@@ -932,7 +940,7 @@ mod tests {
         st.push_periodic(&sample, nvml, 48.5);
         let line = format_periodic_line(1_700_000_000_000, &sample, nvml, 48.5);
         assert!(line.contains("\"kind\":\"sample\""));
-        assert!(line.contains("\"build\":\"Larp-Antigravity-0.7.0-rc2\""));
+        assert!(line.contains("\"build\":\"Larp-Antigravity-0.7.0\""));
         assert!(line.contains("\"gpu_temp_c\":74"));
         assert!(line.contains("\"gpu_power_w\":95.2"));
         assert!(line.contains("\"io_mb_s\":48.5"));
@@ -945,6 +953,11 @@ mod tests {
         assert!(summary.contains("\"v07_wave2\": {"));
         assert!(summary.contains("\"foliage_6539_loaded\":"));
         assert!(summary.contains("\"depth_twin_saved_mb\":"));
+        assert!(summary.contains("\"v07_wave3\": {"));
+        assert!(summary.contains("\"native_f16\":"));
+        assert!(summary.contains("\"native_f16_ops\":"));
+        assert!(summary.contains("\"remat_moved\":"));
+        assert!(summary.contains("\"vec_loads_coalesced\":"));
         assert!(summary.contains("\"draw_buckets\": {"));
         assert!(summary.contains("\"medium\":{\"samples\":1,\"avg_fps\":39.50"));
         assert!(summary.contains("\"gpu_bound_pct\":100.0"));

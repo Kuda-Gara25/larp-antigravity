@@ -3237,10 +3237,11 @@ fn create() -> windows::core::Result<Host> {
         larp_shader::emit::set_host_nvidia(
             adapter.as_ref().and_then(|a| a.GetDesc1().ok()).is_some_and(|d| d.VendorId == 0x10de),
         );
+        let caps = crate::capabilities::probe(&device);
+        larp_shader::emit::set_host_native_f16(caps.native_16bit_ops);
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
-        let _ = crate::capabilities::probe(&device);
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,

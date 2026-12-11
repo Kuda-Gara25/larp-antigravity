@@ -1494,4 +1494,333 @@ mod gpu {
             assert_eq!(ops.iter().filter(|o| *o == name).count(), 1, "{ops:?}");
         }
     }
+
+    fn ref_f16_bits_rne(x: u32) -> u16 {
+        let sign = ((x >> 16) & 0x8000) as u16;
+        let a = x & 0x7FFF_FFFF;
+        let r = if a > 0x7F80_0000 {
+            0x7E00 | ((a >> 13) & 0x3FF)
+        } else if a == 0x7F80_0000 {
+            0x7C00
+        } else if a < 0x3880_0000 {
+            let e = a >> 23;
+            let s = (126u32 - e).min(31);
+            let mant = if e == 0 { 0 } else { (a & 0x7F_FFFF) | 0x80_0000 };
+            let q = mant >> s;
+            let s1 = s - 1;
+            let half = (mant >> s1) & 1;
+            let below = (1u32 << s1) - 1;
+            let rest = u32::from((mant & below) != 0);
+            let lsb_d = q & 1;
+            q + (half & (rest | lsb_d))
+        } else {
+            let rebased = a.wrapping_sub(0x3800_0000);
+            let lsb = (rebased >> 13) & 1;
+            (rebased.wrapping_add(0xFFF).wrapping_add(lsb) >> 13).min(0x7C00)
+        };
+        ((r | u32::from(sign)) & 0xFFFF) as u16
+    }
+
+    fn run_uav_array(host: &Host, shader: &HostShader, inputs: &[u32]) -> Result<Vec<u32>, String> {
+        let _guard = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (root, pso) = host.compute_pipeline(shader)?;
+        let device = &host.device;
+        let padded = inputs.len().next_multiple_of(64);
+        let buf_bytes = (padded * 4) as u64;
+        let in_bytes = (inputs.len() * 4) as u64;
+        // SAFETY: D3D12 objects live past fence completion and buffers are sized for padded dispatches.
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .map_err(|e| e.to_string())?;
+            let alloc: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .map_err(|e| e.to_string())?;
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .map_err(|e| e.to_string())?;
+            let upload = buffer(device, buf_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let target = buffer(device, buf_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+            let zeros = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+            let back = buffer(device, in_bytes.max(4), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+
+            let mut up = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut up)).map_err(|e| e.to_string())?;
+            std::ptr::write_bytes(up.cast::<u8>(), 0, buf_bytes as usize);
+            std::ptr::copy_nonoverlapping(inputs.as_ptr(), up.cast::<u32>(), inputs.len());
+            upload.Unmap(0, None);
+
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .map_err(|e| e.to_string())?;
+            let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: padded as u32,
+                        StructureByteStride: 0,
+                        CounterOffsetInBytes: 0,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    },
+                },
+            };
+            device.CreateUnorderedAccessView(&target, None, Some(&uav), heap.GetCPUDescriptorHandleForHeapStart());
+
+            list.CopyBufferRegion(&target, 0, &upload, 0, buf_bytes);
+            list.ResourceBarrier(&[transition(
+                &target,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            let mut views: Vec<(u8, u8)> = shader
+                .root_cbvs
+                .iter()
+                .map(|&r| (r, 0))
+                .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+                .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
+                .collect();
+            views.sort_unstable();
+            views.dedup();
+            let zero_va = zeros.GetGPUVirtualAddress();
+            let mut scratch = Vec::new();
+            for (k, &(_slot, kind)) in views.iter().enumerate() {
+                let param = 1 + k as u32;
+                match kind {
+                    0 => list.SetComputeRootConstantBufferView(param, zero_va),
+                    1 => list.SetComputeRootShaderResourceView(param, zero_va),
+                    _ => {
+                        let b = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        list.SetComputeRootUnorderedAccessView(param, b.GetGPUVirtualAddress());
+                        scratch.push(b);
+                    }
+                }
+            }
+            let dwords = shader.user_data_dwords().max(1) as usize;
+            let mut ud = vec![0u32; dwords];
+            for u in &shader.user_data {
+                ud[u.index as usize] = match (u.root, u.slot) {
+                    (RootType::Constants, 0) | (RootType::Table, 1) => 0,
+                    (RootType::Other(r), _)
+                        if r == crate::emit::USER_ZERO || r == crate::emit::USER_GROUP_BASE =>
+                    {
+                        0
+                    }
+                    other => return Err(format!("unexpected user data {other:?}")),
+                };
+            }
+            list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+            list.Dispatch((padded / 64) as u32, 1, 1);
+            list.ResourceBarrier(&[transition(
+                &target,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.CopyBufferRegion(&back, 0, &target, 0, in_bytes);
+            list.Close().map_err(|e| e.to_string())?;
+            queue.ExecuteCommandLists(&[Some(list.cast().map_err(|e| e.to_string())?)]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| e.to_string())?;
+            queue.Signal(&fence, 1).map_err(|e| e.to_string())?;
+            let start = std::time::Instant::now();
+            while fence.GetCompletedValue() < 1 {
+                if let Err(e) = device.GetDeviceRemovedReason() {
+                    return Err(format!("device removed: {e}"));
+                }
+                if start.elapsed().as_secs() > 60 {
+                    return Err("the dispatch did not complete".to_owned());
+                }
+                std::hint::spin_loop();
+            }
+
+            let mut p = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+            let out = std::slice::from_raw_parts(p.cast::<u32>(), inputs.len()).to_vec();
+            back.Unmap(0, None);
+            Ok(out)
+        }
+    }
+
+    #[test]
+    fn hardware_native_f16_rne_matches_ieee_across_all_boundaries_and_nans() {
+        let host = match device(false) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("no SM 6.6 hardware device ({e}); skipped");
+                return;
+            }
+        };
+        let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+        // SAFETY: valid D3D12_FEATURE_D3D12_OPTIONS4 out pointer on live device.
+        let o4_ok = unsafe {
+            host.device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, (&raw mut o4).cast(), size_of_val(&o4) as u32)
+                .is_ok()
+        };
+        if !o4_ok || !o4.Native16BitShaderOpsSupported.as_bool() {
+            eprintln!("device lacks Native16BitShaderOpsSupported; skipped");
+            return;
+        }
+
+        struct ResetNativeF16(Option<bool>);
+        impl Drop for ResetNativeF16 {
+            fn drop(&mut self) {
+                lower::TEST_HOST_NATIVE_F16.set(self.0);
+            }
+        }
+        let _reset = ResetNativeF16(lower::TEST_HOST_NATIVE_F16.replace(Some(true)));
+
+        // VOP2 helpers: v_lshlrev_b32 (0x1A), v_or_b32 (0x1C), MUBUF offen=1 (bit 12).
+        let vop2 = |op: u8, vdst: u8, vsrc1: u8, src0: u16| -> u32 {
+            (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+        };
+        let mubuf_offen = |op: u8, vdata: u8, vaddr: u8, srsrc: u8| -> [u32; 2] {
+            let [w0, w1] = mubuf(op, vdata, vaddr, srsrc, false, 0);
+            [w0 | (1 << 12), w1]
+        };
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.push(vop1(0x001, 2, sgpr(6)));           // v2 = tgid.x
+        words.push(vop2(0x1A, 1, 0, 128 + 2));          // v1 = tid.x * 4
+        words.push(vop2(0x1A, 2, 2, 128 + 8));          // v2 = tgid.x * 256
+        words.push(vop2(0x1C, 1, 1, vgpr(2)));          // v1 = byte offset
+        words.extend_from_slice(&mubuf_offen(0x0C, 3, 1, 8)); // buffer_load_dword v3, v1, s[8:11] offen
+        words.push(vop1(0x00A, 0, vgpr(3)));            // v_cvt_f16_f32 v0, v3
+        words.extend_from_slice(&mubuf_offen(0x1C, 0, 1, 8)); // buffer_store_dword v0, v1, s[8:11] offen
+        words.push(S_ENDPGM);
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2: (6 << 1) | (1 << 7), threads: [64, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        let shader = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation of native f16 shader failed");
+        }
+        let parsed = crate::dxbc::Container::parse(&shader.dxil).expect("parse DXBC");
+        let sfi0 = u64::from_le_bytes(parsed.part(crate::dxbc::FourCC::SFI0).expect("SFI0").data.try_into().unwrap());
+        assert_ne!(sfi0 & 0x4_0000, 0, "native f16 shader must carry SFI0 0x40000");
+
+        let half_to_f32 = |h: u16| -> u32 {
+            if h == 0 {
+                return 0;
+            }
+            if h < 0x0400 {
+                (f32::from(h) * 2.0f32.powi(-24)).to_bits()
+            } else if h < 0x7C00 {
+                ((112 + u32::from(h >> 10)) << 23) | (u32::from(h & 0x3FF) << 13)
+            } else {
+                0x7F80_0000
+            }
+        };
+
+        // 223,122 unique finite/denormal/halfway/overflow/inf magnitudes × 2 signs = 446,244 cases.
+        let mut mag_fin = Vec::with_capacity(223_122);
+        for h in 0u16..0x7C00 {
+            let v0 = half_to_f32(h);
+            let v1 = half_to_f32(h + 1);
+            let mid = ((f32::from_bits(v0) + f32::from_bits(v1)) * 0.5).to_bits();
+            for x in [v0.saturating_sub(1), v0, v0 + 1, mid - 1, mid, mid + 1, v1 - 1] {
+                mag_fin.push(x.min(0x7F80_0000));
+            }
+        }
+        // Extra f32 subnormal, overflow (2^16..2^128), and +inf edge magnitudes to reach 223,122.
+        for e in 0..=15u32 {
+            for off in [0u32, 1, 0x3F_FFFF, 0x40_0000, 0x7F_FFFF] {
+                mag_fin.push((e << 23) | off);
+            }
+        }
+        for e in 143u32..=255 {
+            for off in [0u32, 1, 0x1000, 0x2000, 0x7F_FFFF] {
+                mag_fin.push(((e << 23) | off).min(0x7F80_0000));
+            }
+        }
+        mag_fin.sort_unstable();
+        mag_fin.dedup();
+        // Top up deterministically across normal/subnormal exponents to reach 223,122 magnitudes.
+        let mut extra = Vec::with_capacity(223_122 - mag_fin.len() + 1024);
+        let mut probe = 0x3880_0002u32;
+        while extra.len() < 40_000 {
+            if mag_fin.binary_search(&probe).is_err() {
+                extra.push(probe);
+            }
+            probe = probe.wrapping_add(0x411);
+            if probe >= 0x7F80_0000 {
+                probe = 0x0080_0003;
+            }
+        }
+        mag_fin.extend(extra);
+        mag_fin.sort_unstable();
+        mag_fin.dedup();
+        mag_fin.truncate(223_122);
+        assert_eq!(mag_fin.len(), 223_122);
+
+        // 2,059 unique NaN magnitudes × 2 signs = 4,118 cases.
+        let mut mag_nan = Vec::with_capacity(2_059);
+        for p in 0u32..1024 {
+            if p != 0 {
+                mag_nan.push(0x7F80_0000 | (p << 13));
+            }
+            mag_nan.push(0x7F80_0000 | (p << 13) | 0x1FFF);
+        }
+        for low in [1u32, 2, 3, 7, 0x100, 0x7FF, 0xFFF, 0x1000, 0x1001, 0x1800, 0x1FFD, 0x1FFE] {
+            mag_nan.push(0x7F80_0000 | low);
+        }
+        assert_eq!(mag_nan.len(), 2_059);
+
+        let mut cases = Vec::with_capacity(446_244 + 4_118);
+        for &m in mag_fin.iter().chain(mag_nan.iter()) {
+            cases.push(m);
+            cases.push(m | 0x8000_0000);
+        }
+        assert_eq!(cases.len(), 450_362);
+
+        let got = run_uav_array(&host, &shader, &cases).expect("hardware GPU native f16 RNE run");
+        let mut mismatches = 0usize;
+        for (&inp, &out) in cases.iter().zip(&got) {
+            let want = u32::from(ref_f16_bits_rne(inp));
+            if out != want {
+                if mismatches < 8 {
+                    eprintln!("f16 mismatch input={inp:#010x}: gpu={out:#010x}, want={want:#010x}");
+                }
+                mismatches += 1;
+            }
+        }
+        assert_eq!(mismatches, 0, "native f16 RNE hardware mismatch count");
+        eprintln!("hardware native f16 RNE verified: 446244 finite + 4118 NaN = 0 mismatches");
+    }
 }

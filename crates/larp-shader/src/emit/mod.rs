@@ -123,7 +123,10 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
+pub use lower::{
+    host_native_f16, host_nvidia, host_uses_wave32, native_f16_enabled, set_host_max_wave,
+    set_host_native_f16, set_host_nvidia,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
@@ -226,6 +229,16 @@ fn parse_fast_shader_math(value: Option<&str>) -> bool {
 /// Cumulative Wave-3 compiler optimization counters: `(licm_hoisted, fast_math_simplified)`.
 pub fn opt_stats() -> (u64, u64) {
     bitcode::opt::stats()
+}
+
+/// Cumulative Fase-3 shader lowering counters: `(native_f16_converted, vec_loads_coalesced)`.
+pub fn phase3_stats() -> (u64, u64) {
+    lower::phase3_stats()
+}
+
+/// Cumulative count of single-use instructions sunk by [`bitcode::opt::REMAT`].
+pub fn remat_moved() -> u64 {
+    bitcode::opt::remat_moved()
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,

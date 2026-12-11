@@ -76,13 +76,16 @@ pub const FAST_MATH: u32 = 256;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
+/// Sink cheap single-use ALU/bitcast values to their use block after DCE.
+pub const REMAT: u32 = 512;
 /// The default exact passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | LICM;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | LICM | REMAT;
 /// Every default exact pass.
 pub const ALL: u32 = MODULE | FIRST;
 
 static LICM_HOISTED: AtomicU64 = AtomicU64::new(0);
 static FAST_MATH_SIMPLIFIED: AtomicU64 = AtomicU64::new(0);
+static REMAT_MOVED: AtomicU64 = AtomicU64::new(0);
 
 /// Cumulative Wave-3 optimization counts `(licm_hoisted, fast_math_simplified)`.
 pub(crate) fn stats() -> (u64, u64) {
@@ -90,6 +93,11 @@ pub(crate) fn stats() -> (u64, u64) {
         LICM_HOISTED.load(Ordering::Relaxed),
         FAST_MATH_SIMPLIFIED.load(Ordering::Relaxed),
     )
+}
+
+/// Cumulative count of single-use instructions sunk by [`REMAT`].
+pub(crate) fn remat_moved() -> u64 {
+    REMAT_MOVED.load(Ordering::Relaxed)
 }
 
 /// What the instructions a module writes use, of the features a shader
@@ -108,6 +116,8 @@ pub(crate) struct Usage {
     pub heap_samplers: bool,
     /// A 64-bit atomic.
     pub atomic64: bool,
+    /// Native 16-bit types (`half` or `i16`) as a result or operand.
+    pub native16: bool,
 }
 
 const EMPTY_SLOT: u32 = u32::MAX;
@@ -513,12 +523,9 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        let mut cached_tree: Option<Tree> = None;
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | LICM | FAST_MATH) != 0 {
-            // `effects` does not change until `drop_dead()`, and `dominator_tree`
-            // only changes when `prune()` alters branch targets; reusing both
-            // cuts per-shader compile CPU time significantly.
             let effects = self.effects();
-            let mut cached_tree: Option<Tree> = None;
             for _ in 0..4 {
                 let mut changed = if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | FAST_MATH) != 0 {
                     self.merge(passes, &effects, &mut cached_tree)
@@ -539,6 +546,9 @@ impl Module {
         }
         if passes & DEAD != 0 {
             self.drop_dead();
+        }
+        if passes & REMAT != 0 {
+            self.remat(&mut cached_tree);
         }
     }
 
@@ -678,12 +688,38 @@ impl Module {
                 };
                 self.learn(x, holds != (k != 0), facts, depth - 1);
             }
-            // The opposite comparison of the same operands.
+            // A comparison and its opposite on the same operands.
             Op::Cmp(p, a, b) => {
-                let key = (opposite(p), a, b);
-                if let std::collections::hash_map::Entry::Vacant(e) = facts.compares.entry(key) {
-                    e.insert(!holds);
-                    facts.compares_undo.push(key);
+                for (key, value) in [((p, a, b), holds), ((opposite(p), a, b), !holds)] {
+                    if let std::collections::hash_map::Entry::Vacant(e) = facts.compares.entry(key) {
+                        e.insert(value);
+                        facts.compares_undo.push(key);
+                    }
+                }
+            }
+            // A boolean select when one arm is constant restricts both inputs.
+            Op::Select(c, t, f) if self.int_bits(self.insts[i as usize].ty) == Some(1) => {
+                match (
+                    self.int_k(t).map(|k| k.1 != 0),
+                    self.int_k(f).map(|k| k.1 != 0),
+                ) {
+                    (None, Some(false)) if holds => {
+                        self.learn(c, true, facts, depth - 1);
+                        self.learn(t, true, facts, depth - 1);
+                    }
+                    (Some(true), None) if !holds => {
+                        self.learn(c, false, facts, depth - 1);
+                        self.learn(f, false, facts, depth - 1);
+                    }
+                    (Some(false), None) if holds => {
+                        self.learn(c, false, facts, depth - 1);
+                        self.learn(f, true, facts, depth - 1);
+                    }
+                    (None, Some(true)) if !holds => {
+                        self.learn(c, true, facts, depth - 1);
+                        self.learn(t, false, facts, depth - 1);
+                    }
+                    _ => {}
                 }
             }
             _ => {}
@@ -907,8 +943,8 @@ impl Module {
                     return Some(self.bool(holds(0, 0, 32)));
                 }
                 // A bit widened and tested again is the bit.
-                if p == pred::NE
-                    && self.int_k(b).is_some_and(|k| k.1 == 0)
+                if (p == pred::NE && self.int_k(b).is_some_and(|k| k.1 == 0)
+                    || p == pred::EQ && self.int_k(b).is_some_and(|k| k.1 == 1))
                     && let V::Inst(z) = a
                     && let Op::Cast(Cast::ZExt, x) = self.insts[z as usize].op
                     && self.type_of(x) == ty
@@ -935,6 +971,16 @@ impl Module {
                     && c2 == c
                 {
                     (f, inner) = (f2, true);
+                }
+                if self.int_bits(ty) == Some(1) {
+                    if t == c {
+                        t = self.bool(true);
+                        inner = true;
+                    }
+                    if f == c {
+                        f = self.bool(false);
+                        inner = true;
+                    }
                 }
                 if t == f {
                     return Some(t);
@@ -1347,25 +1393,17 @@ impl Module {
     /// (`fixed_read`) into a unique unconditional preheader (`Term::Br(header)`).
     /// Never speculates past a conditional branch and never hoists wave/quad
     /// (`Effect::Lanes`) or side-effecting (`Effect::Writes`) instructions.
-    fn licm(&mut self, passes: u32, effects: &[Effect], cached_tree: &mut Option<Tree>) -> bool {
-        if self.blocks.is_empty() {
-            return false;
-        }
-        let tree = cached_tree.get_or_insert_with(|| self.dominator_tree());
-        // Fast-exit with zero allocations on straight-line/acyclic shaders
-        // (~75% of vertex/pixel shaders have no back-edges at all).
+    /// Collects natural loop block memberships indexed by header block id.
+    fn loop_bodies(&self, tree: &Tree) -> FxHashMap<usize, Vec<bool>> {
         let has_back_edge = tree.order.iter().any(|&latch| {
             successors(self.blocks[latch].term)
                 .iter()
                 .any(|&header| tree.dominates(header, latch))
         });
         if !has_back_edge {
-            return false;
+            return FxHashMap::default();
         }
         let n = self.blocks.len();
-        let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
-
-        // Collect natural loop body per header (merging multiple latches).
         let mut loop_sets: FxHashMap<usize, Vec<bool>> = FxHashMap::default();
         for &latch in &tree.order {
             for &header in successors(self.blocks[latch].term).iter() {
@@ -1388,9 +1426,156 @@ impl Module {
                 }
             }
         }
+        loop_sets
+    }
+
+    /// True if instruction `i` is cheap and pure enough to sink across basic
+    /// blocks into a dominated single non-phi consumer (`Bitcast` or constant-operand integer ALU).
+    fn rematable(&self, i: u32) -> bool {
+        let inst = &self.insts[i as usize];
+        match inst.op {
+            Op::Cast(Cast::Bitcast, _) => true,
+            Op::Bin(
+                Bin::Add | Bin::Sub | Bin::And | Bin::Or | Bin::Shl | Bin::LShr,
+                a,
+                b,
+            ) => {
+                self.int_bits(inst.ty).is_some()
+                    && (self.int_k(a).is_some() || self.int_k(b).is_some())
+            }
+            _ => false,
+        }
+    }
+
+    /// Bounded rematerialization (late single-use sinking): moves pure cheap
+    /// values from a dominator down to their unique reachable non-phi use block
+    /// when `loops(user) ⊆ loops(def)`, shortening register live ranges without
+    /// cloning instructions or sinking into loops.
+    fn remat(&mut self, cached_tree: &mut Option<Tree>) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let tree = cached_tree.get_or_insert_with(|| self.dominator_tree());
+        let loop_sets = self.loop_bodies(tree);
+        let loop_slices: Vec<&[bool]> = loop_sets.values().map(Vec::as_slice).collect();
+        let mut loop_mask = if !loop_slices.is_empty() && loop_slices.len() <= 64 {
+            vec![0u64; self.blocks.len()]
+        } else {
+            Vec::new()
+        };
+        if !loop_mask.is_empty() {
+            for (bit, in_loop) in loop_slices.iter().enumerate() {
+                let m = 1u64 << bit;
+                for (b, &inside) in in_loop.iter().enumerate() {
+                    if inside {
+                        loop_mask[b] |= m;
+                    }
+                }
+            }
+        }
+        let same_or_outer_loop = |d: usize, u: usize| -> bool {
+            if loop_slices.is_empty() {
+                return true;
+            }
+            if !loop_mask.is_empty() {
+                (loop_mask[u] & !loop_mask[d]) == 0
+            } else {
+                loop_slices.iter().all(|in_loop| !in_loop[u] || in_loop[d])
+            }
+        };
+
+        const NO_USE: u32 = u32::MAX;
+        const PINNED: u32 = u32::MAX - 1;
+        let mut user_blk = vec![NO_USE; self.insts.len()];
+        let record = |user_blk: &mut [u32], v: V, blk: u32, pin: bool| {
+            let V::Inst(idx) = v else { return };
+            let slot = &mut user_blk[idx as usize];
+            if pin || *slot != NO_USE {
+                *slot = PINNED;
+            } else {
+                *slot = blk;
+            }
+        };
+        for &b in &tree.order {
+            let bu = b as u32;
+            for &p in &self.blocks[b].phis {
+                for_each_operand(&self.insts[p as usize].op, |v| {
+                    record(&mut user_blk, v, bu, true);
+                });
+            }
+            for &i in &self.blocks[b].body {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    record(&mut user_blk, v, bu, false);
+                });
+            }
+            if let Some(Term::CondBr(c, ..)) = self.blocks[b].term {
+                record(&mut user_blk, c, bu, false);
+            }
+        }
+
+        let n_blocks = self.blocks.len() as u32;
+        let mut sunk: Vec<Vec<u32>> = vec![Vec::new(); self.blocks.len()];
+        let mut moved = 0u64;
+        for &d in tree.order.iter().rev() {
+            let body_len = self.blocks[d].body.len();
+            let mut kept: Option<Vec<u32>> = None;
+            let du = d as u32;
+            for (rev_pos, &i) in self.blocks[d].body.iter().rev().enumerate() {
+                let u_raw = user_blk[i as usize];
+                let u = u_raw as usize;
+                if u_raw < n_blocks
+                    && u != d
+                    && self.rematable(i)
+                    && tree.dominates(d, u)
+                    && same_or_outer_loop(d, u)
+                {
+                    if kept.is_none() {
+                        let tail = body_len - rev_pos;
+                        let mut v = Vec::with_capacity(body_len);
+                        v.extend(self.blocks[d].body[tail..].iter().copied().rev());
+                        kept = Some(v);
+                    }
+                    sunk[u].push(i);
+                    for_each_operand(&self.insts[i as usize].op, |v| {
+                        if let V::Inst(op_id) = v
+                            && user_blk[op_id as usize] == du
+                        {
+                            user_blk[op_id as usize] = u_raw;
+                        }
+                    });
+                    moved += 1;
+                } else if let Some(ref mut v) = kept {
+                    v.push(i);
+                }
+            }
+            if let Some(mut v) = kept {
+                v.reverse();
+                self.blocks[d].body = v;
+            }
+        }
+        if moved == 0 {
+            return false;
+        }
+        for (u, mut list) in sunk.into_iter().enumerate() {
+            if !list.is_empty() {
+                list.reverse();
+                self.blocks[u].body.splice(0..0, list);
+            }
+        }
+        REMAT_MOVED.fetch_add(moved, Ordering::Relaxed);
+        true
+    }
+
+    fn licm(&mut self, passes: u32, effects: &[Effect], cached_tree: &mut Option<Tree>) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let tree = cached_tree.get_or_insert_with(|| self.dominator_tree());
+        let loop_sets = self.loop_bodies(tree);
         if loop_sets.is_empty() {
             return false;
         }
+        let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
 
         // Process innermost loops first (deterministic tie-break by header id).
         let mut loops: Vec<(usize, usize, Vec<bool>)> = loop_sets
@@ -1608,6 +1793,7 @@ impl Module {
         let mut u = Usage::default();
         let reached = self.reached();
         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
+        let narrow = |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16));
         let mut call_kind = Vec::with_capacity(self.funcs.len());
         let mut annotate_id = None;
         for (idx, f) in self.funcs.iter().enumerate() {
@@ -1658,7 +1844,12 @@ impl Module {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                u.native16 |= narrow(inst.ty);
+                for_each_operand(&inst.op, |v| {
+                    let vty = self.type_of(v);
+                    u.int64 |= wide(vty);
+                    u.native16 |= narrow(vty);
+                });
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };
@@ -2318,6 +2509,201 @@ mod tests {
             "NaN constant arithmetic must not be folded"
         );
         assert!(m.write().starts_with(b"BC\xC0\xDE"));
+    }
+
+    #[test]
+    fn facts_learns_boolean_select_exec_masks_and_simplifies_zext_cmp() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let f_in_ty = m.func_ty(i32t, vec![i32t]);
+        m.ptr(f_in_ty);
+        let f_in = m.function("dx.op.threadId.i32", f_in_ty, Some(Attr::ReadNone), false);
+        let f_out_ty = m.func_ty(void, vec![i32t, i32t]);
+        m.ptr(f_out_ty);
+        let f_out = m.function("dx.op.storeOutput.i32", f_out_ty, Some(Attr::NoUnwind), false);
+
+        let b_entry = m.new_block();
+        let b_then = m.new_block();
+        let b_else = m.new_block();
+
+        let c0 = m.i32(0);
+        let c1 = m.i32(1);
+        let c7 = m.i32(7);
+        let a = m.call(b_entry, f_in, vec![c0]);
+        let b = m.call(b_entry, f_in, vec![c1]);
+        let unk = m.call(b_entry, f_in, vec![c7]);
+        let c_gt = m.cmp(b_entry, pred::IUGT, a, c0);
+        let c_lt = m.cmp(b_entry, pred::IULT, b, c7);
+        let c_unk = m.cmp(b_entry, pred::EQ, unk, c0);
+        let fals = m.bool(false);
+        let tru = m.bool(true);
+        // Boolean EXEC guard: select(c_gt, c_lt, false)
+        let guard = m.select(b_entry, c_gt, c_lt, fals);
+        m.terminate(b_entry, Term::CondBr(guard, b_then, b_else));
+
+        // Inside taken branch, FACTS knows guard == true => c_gt == true and c_lt == true.
+        // Same-sense cmp, opposite cmp, and EQ(ZExt(c_unk), 1) must all fold.
+        let dup_gt = m.cmp(b_then, pred::IUGT, a, c0);
+        let opp_lt = m.cmp(b_then, pred::IUGE, b, c7);
+        let wid_unk = m.cast(b_then, Cast::ZExt, c_unk, i32t);
+        let zcmp = m.cmp(b_then, pred::EQ, wid_unk, c1);
+        let s1 = m.select(b_then, c_gt, a, b);
+        let s2 = m.select(b_then, dup_gt, s1, c7);
+        let s3 = m.select(b_then, opp_lt, c0, s2);
+        // Self-identity selects on i1:
+        let id1 = m.select(b_then, zcmp, zcmp, fals);
+        let id2 = m.select(b_then, id1, tru, id1);
+        // Keep id2 live (c_unk is unknown!) so zcmp MUST fold to c_unk rather than die unused.
+        let keep = m.select(b_then, id2, s3, c0);
+        m.call(b_then, f_out, vec![c0, keep]);
+        m.terminate(b_then, Term::Ret);
+
+        // False branch: select(c, true, f) == false => f == false.
+        let sel_or = m.select(b_else, c_unk, tru, opp_lt);
+        let kept = m.select(b_else, sel_or, a, b);
+        m.call(b_else, f_out, vec![c0, kept]);
+        m.terminate(b_else, Term::Ret);
+
+        let V::Inst(wid_id) = wid_unk else { unreachable!() };
+        let V::Inst(zcmp_id) = zcmp else { unreachable!() };
+        m.optimise(ALL);
+        assert!(
+            !m.blocks[b_then].body.contains(&wid_id) && !m.blocks[b_then].body.contains(&zcmp_id),
+            "EQ(ZExt(x:i1), 1) must fold to x"
+        );
+        assert_eq!(
+            m.blocks[b_then].body.len(),
+            2,
+            "expected only select(c_unk, a, c0) + storeOutput in b_then: {:?}",
+            m.blocks[b_then].body
+        );
+        assert!(m.write().starts_with(b"BC\xC0\xDE"));
+    }
+
+    #[test]
+    fn remat_sinks_cheap_const_offset_and_bitcast_across_dominator() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let f_in_ty = m.func_ty(i32t, vec![i32t]);
+        m.ptr(f_in_ty);
+        let f_in = m.function("dx.op.threadId.i32", f_in_ty, Some(Attr::ReadNone), false);
+        let f_out_ty = m.func_ty(void, vec![i32t, f32t]);
+        m.ptr(f_out_ty);
+        let f_out = m.function("dx.op.storeOutput.f32", f_out_ty, Some(Attr::NoUnwind), false);
+
+        let b_entry = m.new_block();
+        let b_then = m.new_block();
+        let b_else = m.new_block();
+        let c0 = m.i32(0);
+        let c4 = m.i32(4);
+        let x = m.call(b_entry, f_in, vec![c0]);
+        let off = m.bin(b_entry, Bin::Add, x, c4);
+        let bc = m.cast(b_entry, Cast::Bitcast, off, f32t);
+        let cond = m.cmp(b_entry, pred::NE, x, c0);
+        m.terminate(b_entry, Term::CondBr(cond, b_then, b_else));
+
+        m.call(b_then, f_out, vec![c0, bc]);
+        m.terminate(b_then, Term::Ret);
+        m.terminate(b_else, Term::Ret);
+
+        let V::Inst(off_id) = off else { unreachable!() };
+        let V::Inst(bc_id) = bc else { unreachable!() };
+        m.optimise(ALL);
+        assert!(!m.blocks[b_entry].body.contains(&off_id));
+        assert!(!m.blocks[b_entry].body.contains(&bc_id));
+        let p_off = m.blocks[b_then].body.iter().position(|&id| id == off_id).expect("off sunk to b_then");
+        let p_bc = m.blocks[b_then].body.iter().position(|&id| id == bc_id).expect("bitcast sunk to b_then");
+        assert!(p_off < p_bc, "chained def must stay before its consumer");
+        assert!(m.write().starts_with(b"BC\xC0\xDE"));
+    }
+
+    #[test]
+    fn remat_never_sinks_memory_load() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let ptr_i32 = m.ptr(i32t);
+        let h_ty = m.named_struct("dx.types.Handle", vec![ptr_i32]);
+        let res_ty = m.named_struct("dx.types.ResRet.f32", vec![i32t; 5]);
+        let f_in_ty = m.func_ty(i32t, vec![i32t]);
+        m.ptr(f_in_ty);
+        let f_in = m.function("dx.op.threadId.i32", f_in_ty, Some(Attr::ReadNone), false);
+        let f_ld_ty = m.func_ty(res_ty, vec![h_ty, i32t]);
+        m.ptr(f_ld_ty);
+        let f_ld = m.function("dx.op.rawBufferLoad.f32", f_ld_ty, Some(Attr::ReadOnly), false);
+        let f_out_ty = m.func_ty(void, vec![i32t, i32t]);
+        m.ptr(f_out_ty);
+        let f_out = m.function("dx.op.storeOutput.i32", f_out_ty, Some(Attr::NoUnwind), false);
+
+        let b_entry = m.new_block();
+        let b_then = m.new_block();
+        let b_else = m.new_block();
+        let c0 = m.i32(0);
+        let h = m.undef(h_ty);
+        let x = m.call(b_entry, f_in, vec![c0]);
+        let ld = m.call(b_entry, f_ld, vec![h, c0]);
+        let cond = m.cmp(b_entry, pred::NE, x, c0);
+        m.terminate(b_entry, Term::CondBr(cond, b_then, b_else));
+
+        let ex = m.extract(b_then, ld, 0);
+        m.call(b_then, f_out, vec![c0, ex]);
+        m.terminate(b_then, Term::Ret);
+        m.terminate(b_else, Term::Ret);
+
+        let V::Inst(ld_id) = ld else { unreachable!() };
+        m.optimise(REMAT);
+        assert!(m.blocks[b_entry].body.contains(&ld_id), "memory load must never sink");
+    }
+
+    #[test]
+    fn remat_never_sinks_into_loop() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let f_in_ty = m.func_ty(i32t, vec![i32t]);
+        m.ptr(f_in_ty);
+        let f_in = m.function("dx.op.threadId.i32", f_in_ty, Some(Attr::ReadNone), false);
+        let f_out_ty = m.func_ty(void, vec![i32t, i32t]);
+        m.ptr(f_out_ty);
+        let f_out = m.function("dx.op.storeOutput.i32", f_out_ty, Some(Attr::NoUnwind), false);
+
+        let b_entry = m.new_block();
+        let b_loop = m.new_block();
+        let b_exit = m.new_block();
+        let c0 = m.i32(0);
+        let c7 = m.i32(7);
+        let tid = m.call(b_entry, f_in, vec![c0]);
+        let inv = m.bin(b_entry, Bin::Add, tid, c7);
+        m.terminate(b_entry, Term::Br(b_loop));
+
+        let phi = m.phi(b_loop, i32t);
+        let next = m.bin(b_loop, Bin::Add, phi, inv);
+        let cond = m.cmp(b_loop, pred::IULT, next, c7);
+        m.set_phi(phi, vec![(c0, b_entry), (next, b_loop)]);
+        m.terminate(b_loop, Term::CondBr(cond, b_loop, b_exit));
+
+        m.call(b_exit, f_out, vec![c0, next]);
+        m.terminate(b_exit, Term::Ret);
+
+        let V::Inst(inv_id) = inv else { unreachable!() };
+        let mut tree = None;
+        assert!(!m.remat(&mut tree), "must not sink outside-loop value into loop");
+        assert!(m.blocks[b_entry].body.contains(&inv_id));
     }
 
     #[test]

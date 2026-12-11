@@ -89,6 +89,7 @@ pub(crate) struct Ty(u32);
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum TypeDef {
     Void,
+    Half,
     Int(u32),
     Float,
     Double,
@@ -169,6 +170,7 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
     Bitcast = 11,
 }
 
@@ -350,6 +352,11 @@ impl Module {
         }
         self.ty(TypeDef::Float)
     }
+    /// Returns the 16-bit IEEE 754 `half` scalar type (`TypeDef::Half`).
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
+    }
+
     pub fn double(&mut self) -> Ty {
         self.ty(TypeDef::Double)
     }
@@ -951,6 +958,7 @@ impl Module {
         for t in &self.types {
             match t {
                 TypeDef::Void => w.record(2, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
@@ -1537,6 +1545,39 @@ mod tests {
         m.set_phi(p_inner, vec![(p_outer, outer), (next, latch)]);
 
         m.single_latches();
+        let bytes = m.write();
+        assert!(bytes.starts_with(b"BC\xC0\xDE"));
+    }
+
+    #[test]
+    fn native_half_narrowing_is_kept_and_reported() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let i16t = m.int(16);
+        let f32t = m.float();
+        let f16t = m.half();
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let f_in_ty = m.func_ty(f32t, vec![i32t]);
+        m.ptr(f_in_ty);
+        let f_in = m.function("dx.op.threadId.f32", f_in_ty, Some(Attr::ReadNone), false);
+        let f_out_ty = m.func_ty(void, vec![i32t, i32t]);
+        m.ptr(f_out_ty);
+        let f_out = m.function("dx.op.storeOutput.i32", f_out_ty, Some(Attr::NoUnwind), false);
+
+        let b = m.new_block();
+        let zero = m.i32(0);
+        let x = m.call(b, f_in, vec![zero]);
+        let h = m.cast(b, Cast::FpTrunc, x, f16t);
+        let bits16 = m.cast(b, Cast::Bitcast, h, i16t);
+        let bits32 = m.cast(b, Cast::ZExt, bits16, i32t);
+        m.call(b, f_out, vec![zero, bits32]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(opt::ALL);
+        assert!(m.usage().native16, "live half/i16 instructions must set usage.native16");
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
     }

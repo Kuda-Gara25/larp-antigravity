@@ -2293,6 +2293,67 @@ thread_local! {
     /// For tests on this thread: whether the host is NVIDIA's for [`user_zero_wanted`], whatever
     /// [`set_host_nvidia`] said (the stage still decides, as on a real host).
     pub(super) static TEST_HOST_NVIDIA: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: override [`native_f16_enabled`] directly.
+    pub(super) static TEST_HOST_NATIVE_F16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the host supports D3D12 native 16-bit shader ops (`Native16BitShaderOpsSupported`).
+static HOST_NATIVE_F16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Cumulative count of `f16_bits` RNE narrowings lowered via native DXIL `half` (`fptrunc`).
+static NATIVE_F16_CONVERTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Cumulative count of scalar `rawBufferLoad` instructions coalesced into vector loads.
+static VEC_LOADS_COALESCED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Sets whether the host GPU supports native 16-bit shader ops (`D3D12_FEATURE_DATA_D3D12_OPTIONS4`).
+pub fn set_host_native_f16(supported: bool) {
+    HOST_NATIVE_F16.store(supported, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns whether the host GPU was reported to support native 16-bit shader ops.
+pub fn host_native_f16() -> bool {
+    HOST_NATIVE_F16.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn native_f16_env_override() -> Option<bool> {
+    fn parse(value: Option<&str>) -> Option<bool> {
+        let v = value?.trim();
+        if matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes") {
+            Some(true)
+        } else if matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") {
+            Some(false)
+        } else {
+            None
+        }
+    }
+    #[cfg(test)]
+    {
+        parse(std::env::var("LARP_NATIVE_F16").ok().as_deref())
+    }
+    #[cfg(not(test))]
+    {
+        static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        *OVERRIDE.get_or_init(|| parse(std::env::var("LARP_NATIVE_F16").ok().as_deref()))
+    }
+}
+
+/// Whether `f16` RNE narrowing should emit native DXIL `half` instructions (`fptrunc`).
+pub fn native_f16_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(wanted) = TEST_HOST_NATIVE_F16.get() {
+        return wanted;
+    }
+    if let Some(over) = native_f16_env_override() {
+        return over;
+    }
+    host_native_f16()
+}
+
+/// Cumulative Fase-3 shader lowering counters: `(native_f16_converted, vec_loads_coalesced)`.
+pub(crate) fn phase3_stats() -> (u64, u64) {
+    (
+        NATIVE_F16_CONVERTED.load(std::sync::atomic::Ordering::Relaxed),
+        VEC_LOADS_COALESCED.load(std::sync::atomic::Ordering::Relaxed),
+    )
 }
 
 /// Whether the host GPU is NVIDIA's: its graphics stages add the host's zero to their
@@ -3284,6 +3345,15 @@ impl<'a> Lower<'a> {
             }
             Some(self.handle((b, i), &src, false, (11, 0))?)
         };
+        if sub.is_none()
+            && let Some(h) = h
+        {
+            let xs = self.raw_load_vec(h, off, None, n);
+            for (k, x) in xs.into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            }
+            return Ok(());
+        }
         let dword = |l: &mut Self, byte: V| -> Result<V, Why> {
             match h {
                 None => l.code_dword(byte),
@@ -5223,8 +5293,11 @@ impl<'a> Lower<'a> {
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
-        let c = self.cur;
         let x = self.as_int(f);
+        if !rtz && native_f16_enabled() {
+            return self.f16_bits_native_rne(x);
+        }
+        let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));
         let t = self.s.m.bin(c, Bin::LShr, x, k16);
@@ -5292,6 +5365,105 @@ impl<'a> Lower<'a> {
         let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
         let r = self.s.m.select(c, is_nan, nan, r);
         self.s.m.bin(c, Bin::Or, r, sign)
+    }
+
+    /// Converts IEEE `f32` bits `x` to round-to-nearest-even IEEE `f16` in the low 16 bits
+    /// using native DXIL `fptrunc float -> half`, pre-rounding normal values on the exact
+    /// subnormal/normal ULP grid (`2^-24` .. `32`) so subnormal rounding and RDNA2 quiet NaN
+    /// payloads remain bit-exact across all `2^32` inputs without branching.
+    fn f16_bits_native_rne(&mut self, x: V) -> V {
+        let c = self.cur;
+        let (k13, k16, k_sign, k_abs) = (
+            self.s.m.i32(13),
+            self.s.m.i32(16),
+            self.s.m.i32(0x8000),
+            self.s.m.i32(0x7FFF_FFFF),
+        );
+        let t = self.s.m.bin(c, Bin::LShr, x, k16);
+        let sign = self.s.m.bin(c, Bin::And, t, k_sign);
+        let a = self.s.m.bin(c, Bin::And, x, k_abs);
+
+        let exp_mask = self.s.m.i32(0x7F80_0000);
+        let exp = self.s.m.bin(c, Bin::And, a, exp_mask);
+        let exp_lo = self.s.m.i32(0x3880_0000);
+        let exp_hi = self.s.m.i32(0x4700_0000);
+        let ex = self
+            .s
+            .op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 39, &[exp, exp_lo]);
+        let ex = self
+            .s
+            .op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[ex, exp_hi]);
+
+        let shift13 = self.s.m.i32(13 << 23);
+        let kf_bits = self.s.m.bin(c, Bin::Add, ex, shift13);
+        let kf = self.as_float(kf_bits);
+        let af = self.as_float(a);
+        let sum = self.s.m.bin(c, Bin::Add, af, kf);
+        let grid = self.s.m.bin(c, Bin::Sub, sum, kf);
+
+        let half_ty = self.s.m.half();
+        let i16_ty = self.s.m.int(16);
+        let h = self.s.m.cast(c, Cast::FpTrunc, grid, half_ty);
+        let b16 = self.s.m.cast(c, Cast::Bitcast, h, i16_ty);
+        let r = self.s.m.cast(c, Cast::ZExt, b16, self.s.t.i32);
+
+        let (infinity, low10, quiet) = (
+            self.s.m.i32(0x7F80_0000),
+            self.s.m.i32(0x3FF),
+            self.s.m.i32(0x7E00),
+        );
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+        let payload = self.s.m.bin(c, Bin::And, payload, low10);
+        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let r = self.s.m.select(c, is_nan, nan, r);
+
+        self.s.flags |= super::shader::flags::LOW_PRECISION | super::shader::flags::NATIVE_LOW_PRECISION;
+        NATIVE_F16_CONVERTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.s.m.bin(c, Bin::Or, r, sign)
+    }
+
+    /// Reads `count` contiguous dwords via chunked (up to 4-dword) `dx.op.rawBufferLoad.f32`.
+    fn raw_load_vec(&mut self, h: V, addr: V, shift: Option<V>, count: u32) -> Vec<V> {
+        let mut out = Vec::with_capacity(count as usize);
+        let undef = self.s.m.undef(self.s.t.i32);
+        let align = self.s.m.i32(4);
+        let mut base = 0u32;
+        while base < count {
+            let chunk = (count - base).min(4);
+            let b = self.cur;
+            let a = if base == 0 {
+                addr
+            } else {
+                let off = self.s.m.i32(4 * base);
+                self.s.m.bin(b, Bin::Add, addr, off)
+            };
+            let a = match shift {
+                Some(shift) => self.shifted(a, shift),
+                None => a,
+            };
+            let mask = self.s.m.i8((1u8 << chunk) - 1);
+            let r = self.s.op(
+                b,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h, a, undef, mask, align],
+            );
+            for lane in 0..chunk {
+                let x = self.s.m.extract(b, r, lane);
+                out.push(self.as_int(x));
+            }
+            if chunk >= 2 {
+                VEC_LOADS_COALESCED.fetch_add(
+                    (chunk - 1) as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+            base += chunk;
+        }
+        out
     }
 
     /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's
@@ -8441,29 +8613,11 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            let mut raw = Vec::new();
-            for k in 0..count {
-                let b = self.cur;
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    b,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
-                raw.push((x, zero));
-            }
+            let raw: Vec<(V, V)> = self
+                .raw_load_vec(h, addr, shift, count)
+                .into_iter()
+                .map(|x| (x, zero))
+                .collect();
             let raw = self.end_guarded(at, &raw);
             let is_cbv = self.s.m.cmp(self.cur, pred::EQ, stride, cbv);
             let at = self.begin_guarded(Some(is_cbv));
@@ -8486,25 +8640,8 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            for k in 0..count {
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
+            let xs = self.raw_load_vec(h, addr, shift, count);
+            for (k, x) in xs.into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
@@ -16313,6 +16450,287 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    fn dxil_sfi0(dxil: &[u8]) -> u64 {
+        let parsed = crate::dxbc::Container::parse(dxil).expect("parse DXBC");
+        let sfi0 = parsed.part(crate::dxbc::FourCC::SFI0).expect("SFI0 part");
+        u64::from_le_bytes(sfi0.data.try_into().expect("SFI0 len"))
+    }
+
+    fn dxil_has_half_type(dxil: &[u8]) -> bool {
+        let mut found = false;
+        dxil_records(dxil, |blk, code, _| {
+            if blk == Some(17) && code == 10 {
+                found = true;
+            }
+        });
+        found
+    }
+
+    fn dxil_call_and_extract3_counts(dxil: &[u8]) -> (usize, usize) {
+        let mut calls = 0usize;
+        let mut ext3 = 0usize;
+        dxil_records(dxil, |blk, code, ops| {
+            if blk == Some(12) {
+                if code == 34 {
+                    calls += 1;
+                } else if code == 26 && ops.get(1) == Some(&3) {
+                    ext3 += 1;
+                }
+            }
+        });
+        (calls, ext3)
+    }
+
+    fn s_buffer_load_dword(dst: u8, sbase: u8, byte_off: u32) -> [u32; 2] {
+        [
+            0x3D << 26 | 0x08 << 18 | (dst as u32) << 6 | (sbase as u32 >> 1),
+            (125 << 25) | (byte_off & 0x1F_FFFF),
+        ]
+    }
+
+    fn s_buffer_load_dwordx8(dst: u8, sbase: u8) -> [u32; 2] {
+        [
+            0x3D << 26 | 0x0B << 18 | (dst as u32) << 6 | (sbase as u32 >> 1),
+            125 << 25,
+        ]
+    }
+
+    fn global_load_dword(vdst: u8, vaddr: u8, saddr: u8, off: u16) -> [u32; 2] {
+        [
+            0x37 << 26 | 0x0C << 18 | 2 << 14 | u32::from(off & 0xFFF),
+            (vdst as u32) << 24 | (saddr as u32 & 0x7F) << 16 | vaddr as u32,
+        ]
+    }
+
+    fn global_load_dwordx4(vdst: u8, vaddr: u8, saddr: u8) -> [u32; 2] {
+        [
+            0x37 << 26 | 0x0E << 18 | 2 << 14,
+            (vdst as u32) << 24 | (saddr as u32 & 0x7F) << 16 | vaddr as u32,
+        ]
+    }
+
+    #[test]
+    fn native_f16_rne_emits_half_fptrunc_and_sfi0_flag() {
+        // v_cvt_f16_f32 v0, v1
+        let prog = |native: bool| {
+            let was = super::TEST_HOST_NATIVE_F16.replace(Some(native));
+            let dxil = emit_image_load_cs(&[vop1(0x00A, 0, 256 + 1)]);
+            super::TEST_HOST_NATIVE_F16.set(was);
+            dxil
+        };
+        let on = prog(true);
+        assert!(dxil_has_half_type(&on), "native f16 RNE must emit TypeDef::Half");
+        assert_ne!(dxil_sfi0(&on) & 0x4_0000, 0, "native f16 must set SFI0 0x40000");
+
+        let off = prog(false);
+        assert!(!dxil_has_half_type(&off), "software f16 path must not emit Half");
+        assert_eq!(dxil_sfi0(&off) & 0x4_0000, 0, "software f16 path must leave SFI0 0x40000 clear");
+    }
+
+    #[test]
+    fn f16_edges_cover_ieee_rne_grid_math() {
+        fn grid_model(bits: u32) -> u16 {
+            let a = bits & 0x7FFF_FFFF;
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            if a > 0x7F80_0000 {
+                return (0x7E00 | ((a >> 13) & 0x3FF)) as u16 | sign;
+            }
+            let ex = (a & 0x7F80_0000).clamp(0x3880_0000, 0x4700_0000);
+            let kf = f32::from_bits(ex + (13 << 23));
+            let grid = (f32::from_bits(a) + kf) - kf;
+            let mag = if grid.is_infinite() {
+                0x7C00u16
+            } else {
+                let g = grid.to_bits();
+                let exp = g >> 23;
+                if g == 0 {
+                    0
+                } else if exp < 113 {
+                    let shift = 126 - exp;
+                    let mant = 0x80_0000 | (g & 0x7F_FFFF);
+                    (mant >> shift) as u16
+                } else {
+                    (((exp - 112) << 10) | ((g & 0x7F_FFFF) >> 13)) as u16
+                }
+            };
+            mag | sign
+        }
+
+        let cases: &[(u32, u16)] = &[
+            (0x0000_0000, 0x0000), // +0.0
+            (0x8000_0000, 0x8000), // -0.0
+            (0x0000_0001, 0x0000), // f32 subnormal -> 0
+            (0x3300_0000, 0x0000), // 2^-25 tie to even -> 0
+            (0x3300_0001, 0x0001), // > 2^-25 -> min f16 subnormal
+            (0x3380_0000, 0x0001), // 2^-24 exact min f16 subnormal
+            (0x33C0_0000, 0x0002), // 3*2^-25 tie to even -> 2
+            (0x387F_C000, 0x03FF), // max subnormal
+            (0x387F_DFFF, 0x03FF), // just below subnormal-to-normal tie -> max subnormal
+            (0x387F_E000, 0x0400), // subnormal-to-normal RNE tie -> min normal 2^-14
+            (0x387F_F000, 0x0400), // above tie -> min normal 2^-14
+            (0x3F80_1000, 0x3C00), // 1.0 + 0.5ulp tie to even (lsb 0)
+            (0x3F80_3000, 0x3C02), // 1.0 + 1.5ulp tie to even (lsb 1 -> 2)
+            (0x477F_E000, 0x7BFF), // max finite f16 65504.0
+            (0x477F_EFFF, 0x7BFF), // < 65520 rounds down to 65504
+            (0x477F_F000, 0x7C00), // 65520 rounds to +inf
+            (0x7F80_0000, 0x7C00), // +inf
+            (0xFF80_0000, 0xFC00), // -inf
+            (0x7FC0_0123, (0x7E00 | ((0x7FC0_0123u32 >> 13) & 0x3FF)) as u16), // QNaN payload
+            (0x7F80_2001, 0x7E01), // SNaN quieted + payload kept
+            (0xFF80_2001, 0xFE01), // -SNaN quieted + sign preserved
+        ];
+        for &(bits, want) in cases {
+            assert_eq!(grid_model(bits), want, "grid_model({bits:#010x})");
+        }
+    }
+
+    fn lower_cs_program(words: &[u32], heap: bool, used_srv: Option<(RootType, u8)>) -> super::Lowered {
+        let mut layout = vec![
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ];
+        let mut used = vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }];
+        if let Some((root, dwords)) = used_srv {
+            layout.push(RootParam {
+                root,
+                table_offset_dwords: 0,
+                sgprs: if root == RootType::Descriptor { 2 } else { 1 },
+                base_register: 0,
+                user_data: 6,
+                slot: 2,
+            });
+            used.push(UsedResource {
+                kind: ResourceType::Srv,
+                root,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords,
+                user_data: 6,
+                slot: 2,
+            });
+        } else if heap {
+            layout.push(RootParam { root: RootType::ResourceHeap, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 6, slot: 2 });
+        }
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout,
+            used,
+            io: StageIo::Cs(ComputeIo { rsrc2: 8 << 1, threads: [1, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+    }
+
+    #[test]
+    fn smem_s_buffer_load_coalesces_srv_and_preserves_t255_guard() {
+        let mut body = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
+        body.extend_from_slice(&s_load_dwordx4(8, 4));
+        body.extend_from_slice(&s_load_dwordx4(16, 6));
+        body.extend_from_slice(&s_buffer_load_dwordx8(24, 16));
+        body.push(vop1(0x001, 0, 24));
+        for reg in 25..=31u8 {
+            body.push(vop2(0x03, 0, 0, reg as u16));
+        }
+        body.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        body.push(S_ENDPGM);
+
+        let mut scalar_body = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
+        scalar_body.extend_from_slice(&s_load_dwordx4(8, 4));
+        scalar_body.extend_from_slice(&s_load_dwordx4(16, 6));
+        for k in 0..8u8 {
+            scalar_body.extend_from_slice(&s_buffer_load_dword(24 + k, 16, u32::from(k) * 4));
+        }
+        scalar_body.push(vop1(0x001, 0, 24));
+        for reg in 25..=31u8 {
+            scalar_body.push(vop2(0x03, 0, 0, reg as u16));
+        }
+        scalar_body.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        scalar_body.push(S_ENDPGM);
+
+        // 1) Explicit Table Buffer SRV: 8 dwords coalesce from 8 loads to 2 x4 loads (6 saved).
+        let srv = lower_cs_program(&body, false, Some((RootType::Table, 4)));
+        let srv_scalar = lower_cs_program(&scalar_body, false, Some((RootType::Table, 4)));
+        let (calls_srv, ext3_srv) = dxil_call_and_extract3_counts(&srv.dxil);
+        let (calls_scalar, _) = dxil_call_and_extract3_counts(&srv_scalar.dxil);
+        assert!(ext3_srv >= 2, "expected 2 x4 vector extracts up to lane 3, got {ext3_srv}");
+        assert_eq!(calls_scalar - calls_srv, 12, "expected 8->2 rawBufferLoad+clamp reduction: scalar={calls_scalar}, vec={calls_srv}");
+
+        // 2) Dynamic ResourceHeap (#2187 t255 guard + CBV fallback preserved + 2 x4 loads).
+        let heap = lower_cs_program(&body, true, None);
+        let heap_scalar = lower_cs_program(&scalar_body, true, None);
+        let names = dxil_names(&heap.dxil);
+        let (calls_heap, ext3_heap) = dxil_call_and_extract3_counts(&heap.dxil);
+        let (calls_heap_scalar, _) = dxil_call_and_extract3_counts(&heap_scalar.dxil);
+        assert!(ext3_heap >= 2, "expected ResourceHeap s_buffer_load_dwordx8 x4 lane-3 extracts, got {ext3_heap}");
+        assert_eq!(calls_heap_scalar - calls_heap, 53, "expected 8->2 rawBufferLoad + t255 guard reduction under ResourceHeap: {calls_heap_scalar} -> {calls_heap}");
+        assert!(
+            names.iter().any(|n| n.starts_with("dx.op.cbufferLoadLegacy")),
+            "expected #2187 CBV fallback preserved in ResourceHeap smem: {names:?}"
+        );
+    }
+
+    #[test]
+    fn flat_global_load_coalesces_dwordx4() {
+        let mut body = vec![s_mov_b32(5, 0x80)];
+        body.extend_from_slice(&s_load_dwordx4(8, 4));
+        body.push(vop1(0x001, 2, 128)); // v2 = 0
+        body.extend_from_slice(&global_load_dwordx4(4, 2, 6));
+        body.push(vop1(0x001, 0, 256 + 4));
+        body.push(vop2(0x03, 0, 0, 256 + 5));
+        body.push(vop2(0x03, 0, 0, 256 + 6));
+        body.push(vop2(0x03, 0, 0, 256 + 7));
+        body.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        body.push(S_ENDPGM);
+
+        let mut scalar_body = vec![s_mov_b32(5, 0x80)];
+        scalar_body.extend_from_slice(&s_load_dwordx4(8, 4));
+        scalar_body.push(vop1(0x001, 2, 128));
+        for k in 0..4u8 {
+            scalar_body.extend_from_slice(&global_load_dword(4 + k, 2, 6, u16::from(k) * 4));
+        }
+        scalar_body.push(vop1(0x001, 0, 256 + 4));
+        scalar_body.push(vop2(0x03, 0, 0, 256 + 5));
+        scalar_body.push(vop2(0x03, 0, 0, 256 + 6));
+        scalar_body.push(vop2(0x03, 0, 0, 256 + 7));
+        scalar_body.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        scalar_body.push(S_ENDPGM);
+
+        let low = lower_cs_program(&body, false, Some((RootType::Descriptor, 2)));
+        let scalar = lower_cs_program(&scalar_body, false, Some((RootType::Descriptor, 2)));
+        let (calls, ext3) = dxil_call_and_extract3_counts(&low.dxil);
+        let (calls_scalar, _) = dxil_call_and_extract3_counts(&scalar.dxil);
+        assert!(ext3 >= 1, "expected 4-lane rawBufferLoad extract index 3, got {ext3}");
+        assert_eq!(calls_scalar - calls, 6, "expected 4->1 rawBufferLoad+clamp reduction: scalar={calls_scalar}, vec={calls}");
     }
 }
 
