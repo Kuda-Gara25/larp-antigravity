@@ -26,6 +26,7 @@ pub(crate) struct CapabilityReport {
     pub(crate) vram_governor_enabled: bool,
     pub(crate) rt_build_mode: &'static str,
     pub(crate) rt_static_fast_trace: bool,
+    pub(crate) native_16bit_ops: bool,
 }
 
 static REPORT: OnceLock<CapabilityReport> = OnceLock::new();
@@ -125,6 +126,17 @@ pub(crate) fn probe(device: &ID3D12Device) -> &'static CapabilityReport {
                 .is_ok()
         };
 
+        let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+        let o4_ok = unsafe {
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS4,
+                    (&mut o4 as *mut D3D12_FEATURE_DATA_D3D12_OPTIONS4).cast(),
+                    std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS4>() as u32,
+                )
+                .is_ok()
+        };
+
         let report = CapabilityReport {
             raytracing_tier: if rt_ok { raytracing_tier_name(o5.RaytracingTier) } else { "unknown" },
             mesh_shader_tier: if mesh_ok { mesh_shader_tier_name(o7.MeshShaderTier) } else { "unknown" },
@@ -140,6 +152,7 @@ pub(crate) fn probe(device: &ID3D12Device) -> &'static CapabilityReport {
             vram_governor_enabled: crate::cardmem::vram_governor_enabled(),
             rt_build_mode: crate::rt::build_mode_name(),
             rt_static_fast_trace: crate::rt::static_fast_trace_enabled(),
+            native_16bit_ops: o4_ok && o4.Native16BitShaderOpsSupported.as_bool(),
         };
 
         tracing::info!(
@@ -157,7 +170,8 @@ pub(crate) fn probe(device: &ID3D12Device) -> &'static CapabilityReport {
             vram_governor = report.vram_governor_enabled,
             rt_build_mode = report.rt_build_mode,
             rt_static_fast_trace = report.rt_static_fast_trace,
-            "antigravity v0.6 capabilities"
+            native_16bit_ops = report.native_16bit_ops,
+            "antigravity v0.7 capabilities"
         );
         report
     })

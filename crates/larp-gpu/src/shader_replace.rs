@@ -174,6 +174,8 @@ static FOLDER: OnceLock<Result<HashMap<(ReplacementHash, &'static str), File>, S
 /// program's first use); files whose program does not translate.
 static REPLACED: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
+static FOLIAGE_6539_APPLIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FOLIAGE_64EA_APPLIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 /// Programs replaced without a translation (an interface from the layout and the file).
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
@@ -1038,6 +1040,13 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     // (nor are the translation's meetings its)
     host.lds_meetings = [0; 2];
     REPLACED.fetch_add(1, Relaxed);
+    if stage == "pixel" {
+        if hash == "6539386abadf88c7" {
+            FOLIAGE_6539_APPLIED.store(true, Relaxed);
+        } else if hash == "64ea0f3428db6a24" {
+            FOLIAGE_64EA_APPLIED.store(true, Relaxed);
+        }
+    }
     if file.heap {
         let mut heap = HEAP.lock().unwrap_or_else(|e| e.into_inner());
         let hash = ReplacementHash::parse(hash).expect("entry validated the replacement hash");
@@ -1206,6 +1215,30 @@ pub fn heap_structures(hash: &str) -> bool {
 /// translate (and have no interface of their own), since the start.
 pub fn counts() -> [u64; 3] {
     [REPLACED.load(Relaxed), REFUSED.load(Relaxed), UNTRANSLATED.load(Relaxed)]
+}
+
+/// Zero-overhead snapshot for `telemetry::summary_json()` (`v07_wave2`):
+/// `(usable_in_folder, applied, refused, foliage_6539_loaded, foliage_64ea_loaded, foliage_6539_applied, foliage_64ea_applied)`.
+pub(crate) fn wave2_stats() -> (usize, u64, u64, bool, bool, bool, bool) {
+    let (usable, loaded_6539, loaded_64ea) = FOLDER
+        .get()
+        .and_then(|f| f.as_ref().ok())
+        .map_or((0, false, false), |files| {
+            let h65 = ReplacementHash::parse("6539386abadf88c7")
+                .is_some_and(|h| files.contains_key(&(h, "pixel")));
+            let h64 = ReplacementHash::parse("64ea0f3428db6a24")
+                .is_some_and(|h| files.contains_key(&(h, "pixel")));
+            (files.len(), h65, h64)
+        });
+    (
+        usable,
+        REPLACED.load(Relaxed),
+        REFUSED.load(Relaxed),
+        loaded_6539,
+        loaded_64ea,
+        FOLIAGE_6539_APPLIED.load(Relaxed),
+        FOLIAGE_64EA_APPLIED.load(Relaxed),
+    )
 }
 
 /// The diagnostics report's line.

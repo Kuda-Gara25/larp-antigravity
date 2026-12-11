@@ -402,6 +402,25 @@ impl Drop for Twin {
 pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Lock-free telemetry counters for lazy depth-UAV twin backing (PR #2420):
+/// eligible textures created, eligible backing bytes, twins materialized on first use,
+/// and materialized bytes.
+static DEPTH_TWIN_ELIGIBLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DEPTH_TWIN_ELIGIBLE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DEPTH_TWIN_MATERIALIZED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DEPTH_TWIN_MATERIALIZED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Returns `(eligible_count, materialized_count, deferred_saved_bytes)` for `telemetry::summary_json()`.
+pub(crate) fn depth_twin_savings_stats() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let eligible = DEPTH_TWIN_ELIGIBLE.load(Relaxed);
+    let materialized = DEPTH_TWIN_MATERIALIZED.load(Relaxed);
+    let saved_bytes = DEPTH_TWIN_ELIGIBLE_BYTES
+        .load(Relaxed)
+        .saturating_sub(DEPTH_TWIN_MATERIALIZED_BYTES.load(Relaxed));
+    (eligible, materialized, saved_bytes)
+}
+
 /// Depth planes drawn from their twins by the pass since the last
 /// frame-rate line; and since the start, how often a depth plane's twin
 /// lacked what was written to the plane (not given to it).
@@ -1625,6 +1644,10 @@ fn hosted_with_twin(this: This, make: bool, need_twin: bool) -> Option<Made> {
         }
         COPIES_MADE.fetch_add(1, Relaxed);
         let host = std::sync::Arc::new(host);
+        if pending_twin.is_some() {
+            DEPTH_TWIN_ELIGIBLE.fetch_add(1, Relaxed);
+            DEPTH_TWIN_ELIGIBLE_BYTES.fetch_add(host.bytes, Relaxed);
+        }
         // A texture of the title's events: filled whole from title memory
         // now (what its last event left there), ahead of the next
         // submission, and fed from then on. Under the lock: a thread that
@@ -1642,6 +1665,8 @@ fn hosted_with_twin(this: This, make: bool, need_twin: bool) -> Option<Made> {
     // Addressed by the same lock as the host copy. A descriptor or a
     // barrier must see the result of the single allocation attempt.
     if need_twin && let Some(format) = made.pending_twin.take() {
+        DEPTH_TWIN_MATERIALIZED.fetch_add(1, Relaxed);
+        DEPTH_TWIN_MATERIALIZED_BYTES.fetch_add(made.copy.bytes, Relaxed);
         made.twin = twin_texture(&r.desc, &made.copy.texture, format);
     }
     Some(made.clone())

@@ -220,6 +220,82 @@ impl IoSampler {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+struct DrawBucketStats {
+    samples: u64,
+    fps_sum: f64,
+    min_fps: f64,
+    cpu_prep_sum: f64,
+    gpu_ms_sum: f64,
+    gpu_busy_sum: f64,
+    gpu_busy_samples: u64,
+    gpu_bound_samples: u64,
+}
+
+impl DrawBucketStats {
+    fn record(&mut self, s: &PeriodicSample) {
+        if !s.fps.is_finite() || s.fps <= 0.0 {
+            return;
+        }
+        self.samples += 1;
+        self.fps_sum += s.fps;
+        if self.samples == 1 || s.fps < self.min_fps {
+            self.min_fps = s.fps;
+        }
+        if s.cpu_prep_ms.is_finite() {
+            self.cpu_prep_sum += s.cpu_prep_ms;
+        }
+        if s.gpu_ms.is_finite() {
+            self.gpu_ms_sum += s.gpu_ms;
+        }
+        let gpu_bound = match s.gpu_busy_pct {
+            Some(pct) if pct.is_finite() => {
+                self.gpu_busy_sum += pct;
+                self.gpu_busy_samples += 1;
+                pct >= 85.0
+            }
+            _ => s.gpu_ms.is_finite() && s.cpu_prep_ms.is_finite() && s.gpu_ms >= s.cpu_prep_ms * 1.5,
+        };
+        if gpu_bound {
+            self.gpu_bound_samples += 1;
+        }
+    }
+
+    fn to_json(&self) -> String {
+        if self.samples == 0 {
+            return "{\"samples\":0,\"avg_fps\":0.00,\"min_fps\":0.00,\"avg_cpu_prep_ms\":0.00,\"avg_gpu_ms\":0.00,\"avg_gpu_busy_pct\":0.0,\"gpu_bound_pct\":0.0}".to_owned();
+        }
+        let n = self.samples as f64;
+        let avg_busy = if self.gpu_busy_samples > 0 {
+            self.gpu_busy_sum / self.gpu_busy_samples as f64
+        } else {
+            0.0
+        };
+        let gpu_bound_pct = (self.gpu_bound_samples as f64 / n) * 100.0;
+        format!(
+            "{{\"samples\":{},\"avg_fps\":{:.2},\"min_fps\":{:.2},\"avg_cpu_prep_ms\":{:.2},\"avg_gpu_ms\":{:.2},\"avg_gpu_busy_pct\":{:.1},\"gpu_bound_pct\":{:.1}}}",
+            self.samples,
+            self.fps_sum / n,
+            self.min_fps,
+            self.cpu_prep_sum / n,
+            self.gpu_ms_sum / n,
+            avg_busy,
+            gpu_bound_pct,
+        )
+    }
+}
+
+fn env_json_str(key: &str, default: &str) -> String {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| default.to_owned())
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+        .collect()
+}
+
 struct SessionState {
     intervals_us: Vec<u32>,
     total_frames: u64,
@@ -231,6 +307,9 @@ struct SessionState {
     last_null_views: u64,
     peak_draws: u64,
     total_pipeline_waits: u64,
+    total_vram_spills: u64,
+    total_frame_stalls: u64,
+    buckets: [DrawBucketStats; 4],
     peak_gpu_temp_c: u32,
     peak_gpu_power_w: f64,
     peak_io_mb_s: f64,
@@ -249,18 +328,24 @@ impl SessionState {
             last_null_views: 0,
             peak_draws: 0,
             total_pipeline_waits: 0,
+            total_vram_spills: 0,
+            total_frame_stalls: 0,
+            buckets: [DrawBucketStats::default(); 4],
             peak_gpu_temp_c: 0,
             peak_gpu_power_w: 0.0,
             peak_io_mb_s: 0.0,
         }
     }
 
-    fn push_interval(&mut self, us: u32, making_pipelines: u64) {
+    fn push_interval(&mut self, us: u32, making_pipelines: u64, shared_gpu_mb: u64) {
         self.total_frames += 1;
         if us >= STUTTER_THRESHOLD_US {
             self.stutters_over_50ms += 1;
-            if making_pipelines > 0 {
-                self.total_pipeline_waits += 1;
+            match classify_stall(us, making_pipelines, shared_gpu_mb) {
+                "pipeline_wait" => self.total_pipeline_waits += 1,
+                "vram_spill" => self.total_vram_spills += 1,
+                "frame_stall" => self.total_frame_stalls += 1,
+                _ => {}
             }
         }
         if self.intervals_us.len() < MAX_INTERVAL_HISTORY {
@@ -275,6 +360,16 @@ impl SessionState {
         if s.draws >= 500.0 && s.fps.is_finite() && s.fps > 0.0 {
             self.fps_sum += s.fps;
             self.fps_samples += 1;
+            let idx = if s.draws < 3500.0 {
+                0
+            } else if s.draws < 6000.0 {
+                1
+            } else if s.draws < 9000.0 {
+                2
+            } else {
+                3
+            };
+            self.buckets[idx].record(s);
         }
         self.peak_vram_mb = self.peak_vram_mb.max(s.vram_used_mb);
         self.peak_shared_mb = self.peak_shared_mb.max(s.shared_gpu_mb);
@@ -339,7 +434,7 @@ impl SessionState {
 
         let caps_json = match crate::capabilities::current() {
             Some(c) => format!(
-                "{{\"rt_tier\":\"{}\",\"mesh_tier\":\"{}\",\"enhanced_barriers\":{},\"dxr_1_2_ready\":{},\"ser_supported\":{},\"uma\":{},\"cache_coherent_uma\":{},\"dlssd_dll\":{},\"nvml\":{},\"async_compute\":{},\"pipeline_pack\":{},\"vram_governor\":{},\"rt_build_mode\":\"{}\",\"rt_static_fast_trace\":{}}}",
+                "{{\"rt_tier\":\"{}\",\"mesh_tier\":\"{}\",\"enhanced_barriers\":{},\"dxr_1_2_ready\":{},\"ser_supported\":{},\"uma\":{},\"cache_coherent_uma\":{},\"dlssd_dll\":{},\"nvml\":{},\"async_compute\":{},\"pipeline_pack\":{},\"vram_governor\":{},\"rt_build_mode\":\"{}\",\"rt_static_fast_trace\":{},\"native_16bit_ops\":{}}}",
                 c.raytracing_tier,
                 c.mesh_shader_tier,
                 c.enhanced_barriers,
@@ -354,6 +449,7 @@ impl SessionState {
                 c.vram_governor_enabled,
                 c.rt_build_mode,
                 c.rt_static_fast_trace,
+                c.native_16bit_ops,
             ),
             None => "null".to_owned(),
         };
@@ -370,6 +466,24 @@ impl SessionState {
         let (soft_cpuset_binds, hard_affinity_binds) = placement_bind_counts();
         let (sendprep_splits, sendprep_groups) = crate::host::sendprep::wave1_stats();
         let telemetry_ecoqos = telemetry_ecoqos_enabled();
+        let (
+            sr_usable,
+            sr_applied,
+            sr_refused,
+            foliage_6539_loaded,
+            foliage_64ea_loaded,
+            foliage_6539_applied,
+            foliage_64ea_applied,
+        ) = crate::shader_replace::wave2_stats();
+        let (dt_eligible, dt_materialized, dt_saved_bytes) =
+            crate::resource::depth_twin_savings_stats();
+        let dt_saved_mb = dt_saved_bytes as f64 / (1024.0 * 1024.0);
+        let rr_active = crate::rr::asked();
+        let cfg_upscaler = env_json_str("LARP_UPSCALER", "default");
+        let cfg_scale = env_json_str("LARP_UPSCALER_SCALE", "default");
+        let cfg_fg = env_json_str("LARP_FRAME_GENERATION", "default");
+        let cfg_res = env_json_str("LARP_RESOLUTION", "default");
+        let view_heap_limit = larp_shader::emit::view_heap_limit();
 
         let hs = top_hotspots(10);
         let hs_items: Vec<String> = hs
@@ -421,6 +535,10 @@ impl SessionState {
                 "  \"v06_wave2\": {{\"copy_memo_hits\":{},\"copy_memo_misses\":{},\"layout_cache_hits\":{},\"layout_cache_misses\":{},\"indirect_sig_hits\":{}}},\n",
                 "  \"v06_wave3\": {{\"licm_hoisted\":{},\"fast_math_simplified\":{},\"fast_shader_math\":{},\"rt_skip_procedural_sites\":{}}},\n",
                 "  \"v07_wave1\": {{\"placement_mode\":\"{}\",\"soft_cpuset_binds\":{},\"hard_affinity_binds\":{},\"sendprep_splits\":{},\"sendprep_groups\":{},\"telemetry_ecoqos\":{}}},\n",
+                "  \"v07_wave2\": {{\"shader_replace_usable\":{},\"shader_replace_applied\":{},\"shader_replace_refused\":{},\"foliage_6539_loaded\":{},\"foliage_64ea_loaded\":{},\"foliage_6539_applied\":{},\"foliage_64ea_applied\":{},\"depth_twin_eligible\":{},\"depth_twin_materialized\":{},\"depth_twin_saved_mb\":{:.1}}},\n",
+                "  \"stall_breakdown\": {{\"pipeline_wait\":{},\"vram_spill\":{},\"frame_stall\":{}}},\n",
+                "  \"draw_buckets\": {{\"light\":{},\"medium\":{},\"dense\":{},\"extreme\":{}}},\n",
+                "  \"active_config\": {{\"rr_active\":{},\"upscaler\":\"{}\",\"upscaler_scale\":\"{}\",\"frame_gen\":\"{}\",\"resolution\":\"{}\",\"view_heap_limit\":{}}},\n",
                 "  \"capabilities\": {},\n",
                 "  \"top_hotspot_pipelines\": [{}]\n",
                 "}}\n"
@@ -480,6 +598,29 @@ impl SessionState {
             sendprep_splits,
             sendprep_groups,
             telemetry_ecoqos,
+            sr_usable,
+            sr_applied,
+            sr_refused,
+            foliage_6539_loaded,
+            foliage_64ea_loaded,
+            foliage_6539_applied,
+            foliage_64ea_applied,
+            dt_eligible,
+            dt_materialized,
+            dt_saved_mb,
+            self.total_pipeline_waits,
+            self.total_vram_spills,
+            self.total_frame_stalls,
+            self.buckets[0].to_json(),
+            self.buckets[1].to_json(),
+            self.buckets[2].to_json(),
+            self.buckets[3].to_json(),
+            rr_active,
+            cfg_upscaler,
+            cfg_scale,
+            cfg_fg,
+            cfg_res,
+            view_heap_limit,
             caps_json,
             hs_items.join(","),
         )
@@ -687,7 +828,7 @@ fn sender() -> Option<&'static SyncSender<TelemetryEvent>> {
             while let Ok(ev) = rx.recv() {
                 match ev {
                     TelemetryEvent::Interval { ts_ms, us, making_pipelines, shared_gpu_mb } => {
-                        state.push_interval(us, making_pipelines);
+                        state.push_interval(us, making_pipelines, shared_gpu_mb);
                         if us >= STUTTER_THRESHOLD_US {
                             let _ = writer.write_all(
                                 format_stutter_line(ts_ms, us, making_pipelines, shared_gpu_mb).as_bytes(),
@@ -753,12 +894,14 @@ mod tests {
     #[test]
     fn formats_valid_jsonl_and_summary() {
         let mut st = SessionState::new();
-        for _ in 0..95 {
-            st.push_interval(25_000, 0);
+        for _ in 0..93 {
+            st.push_interval(25_000, 0, 0);
         }
         for _ in 0..5 {
-            st.push_interval(80_000, 2);
+            st.push_interval(80_000, 2, 0);
         }
+        st.push_interval(70_000, 0, 1600);
+        st.push_interval(65_000, 0, 200);
         let sample = PeriodicSample {
             fps: 39.5,
             frametime_ms: 25.3,
@@ -796,8 +939,16 @@ mod tests {
         let stutter = format_stutter_line(1_700_000_000_000, 80_000, 2, 0);
         assert!(stutter.contains("\"stall_cause\":\"pipeline_wait\""));
         let summary = st.summary_json();
-        assert!(summary.contains("\"stutters_over_50ms\": 5"));
+        assert!(summary.contains("\"stutters_over_50ms\": 7"));
         assert!(summary.contains("\"pipeline_wait_stutters\": 5"));
+        assert!(summary.contains("\"stall_breakdown\": {\"pipeline_wait\":5,\"vram_spill\":1,\"frame_stall\":1}"));
+        assert!(summary.contains("\"v07_wave2\": {"));
+        assert!(summary.contains("\"foliage_6539_loaded\":"));
+        assert!(summary.contains("\"depth_twin_saved_mb\":"));
+        assert!(summary.contains("\"draw_buckets\": {"));
+        assert!(summary.contains("\"medium\":{\"samples\":1,\"avg_fps\":39.50"));
+        assert!(summary.contains("\"gpu_bound_pct\":100.0"));
+        assert!(summary.contains("\"active_config\": {\"rr_active\":"));
         assert!(summary.contains("\"heaviest_draw_bucket\": \"urban_dense\""));
         assert!(summary.contains("\"peak_gpu_temp_c\": 74"));
         assert!(summary.contains("\"bvh_tlas_builds\":"));
