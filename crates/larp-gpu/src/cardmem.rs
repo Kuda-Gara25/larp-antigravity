@@ -160,30 +160,43 @@ fn look() -> (Option<Figures>, u64) {
         return (None, 0);
     };
     let frame = crate::frame::current();
-    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
-    }
-    let asked = ASKED.load(Relaxed);
-    let vm = host.video_memory();
-    let shared_used = vm.map_or(0, |[_, _, _, su]| su);
-    SHARED_USED_BYTES.store(shared_used, Relaxed);
-    l.figures = vm.map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
-    });
-    l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    PLACED_SINCE.store(0, Relaxed);
-    (l.frame, l.at) = (frame, Some(Instant::now()));
-    add(LOOKS, 1);
-    if let Some(f) = l.figures {
-        if f.used > f.target() {
-            add(LOOKS_OVER, 1);
+    let (figures, heaps, escalated) = {
+        let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
+            return (l.figures, l.heaps);
         }
-        update_governor_tier(f, shared_used);
+        let asked = ASKED.load(Relaxed);
+        let vm = host.video_memory();
+        let shared_used = vm.map_or(0, |[_, _, _, su]| su);
+        SHARED_USED_BYTES.store(shared_used, Relaxed);
+        l.figures = vm.map(|[system, used, ..]| Figures {
+            budget: if asked == 0 { system } else { system.min(asked) },
+            system,
+            used,
+        });
+        l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+        PLACED_SINCE.store(0, Relaxed);
+        (l.frame, l.at) = (frame, Some(Instant::now()));
+        add(LOOKS, 1);
+        let mut escalated = None;
+        if let Some(f) = l.figures {
+            if f.used > f.target() {
+                add(LOOKS_OVER, 1);
+            }
+            if update_governor_tier(f, shared_used) {
+                let tier = GOV_TIER.load(Relaxed);
+                if tier >= 1 {
+                    escalated = Some((f, tier));
+                }
+            }
+        }
+        (l.figures, l.heaps, escalated)
+    };
+    // Lock `LOOK` released before calling `mips::trim_on_pressure()` to preserve lock order.
+    if let Some((f, tier)) = escalated {
+        crate::mips::trim_on_pressure(f.target(), tier);
     }
-    (l.figures, l.heaps)
+    (figures, heaps)
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -341,7 +354,7 @@ fn next_governor_tier(prev: u64, f: Figures, shared_used: u64) -> u64 {
     local_tier.max(spill_floor)
 }
 
-fn update_governor_tier(f: Figures, shared_used: u64) {
+fn update_governor_tier(f: Figures, shared_used: u64) -> bool {
     let prev = GOV_TIER.load(Relaxed);
     let next = next_governor_tier(prev, f, shared_used);
     if next != prev {
@@ -355,7 +368,21 @@ fn update_governor_tier(f: Figures, shared_used: u64) {
             budget_mb = f.budget >> 20,
             "vram governor: pressure tier changed"
         );
+        return next > prev;
     }
+    false
+}
+
+/// Whether `bytes` of `GPU_UPLOAD` staging fits cleanly under `f.target()` while
+/// VRAM Governor pressure remains at Comfort or Warm (`tier <= 1`).
+#[inline]
+pub(crate) fn gpu_upload_vram_ok(tier: u64, f: Figures, bytes: u64) -> bool {
+    tier <= 1 && f.used.saturating_add(bytes) <= f.target()
+}
+
+pub(crate) fn gpu_upload_room(bytes: u64) -> bool {
+    let Some(f) = figures() else { return false };
+    gpu_upload_vram_ok(governor_tier(), f, bytes)
 }
 
 fn apply_governor_band(raw_band: u32, user_drop: u32, tier: u64) -> u32 {
@@ -513,7 +540,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            mb(crate::texheap::block_bytes()),
             mb(all.saturating_sub(pooled))
         )
     });
@@ -591,5 +618,16 @@ mod governor_tests {
         // Extreme shared spike (>= 1792 MB) escalates to Tier 3 regardless of local.
         assert_eq!(next_governor_tier(0, f(5200), 1800 << 20), 3);
         assert!(is_real_vram_spill(f(5200), 1700 << 20));
+    }
+
+    #[test]
+    fn gpu_upload_room_uses_governor_target_headroom_in_tier_0_1() {
+        let budget = 6600u64 << 20; // may_place 80% = 5280 MB, f.target() ~= 6187 MB
+        let f_start = Figures { budget, system: budget, used: 5290 << 20 };
+        assert!(gpu_upload_vram_ok(0, f_start, 16 << 20));
+        assert!(gpu_upload_vram_ok(1, f_start, 16 << 20));
+        assert!(!gpu_upload_vram_ok(2, f_start, 16 << 20));
+        let f_full = Figures { budget, system: budget, used: f_start.target() };
+        assert!(!gpu_upload_vram_ok(1, f_full, 16 << 20));
     }
 }

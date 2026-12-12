@@ -226,6 +226,107 @@ fn budget_from(from: u8) -> &'static str {
 /// multiple of 64 KiB, as the title counts its use (a small page is
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
+fn parse_cat_floor_mb(raw: Option<&str>) -> u64 {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => s.parse::<u64>().unwrap_or(32),
+        None => 32,
+    }
+}
+
+fn stream_cat_floor_bytes() -> u64 {
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        parse_cat_floor_mb(std::env::var("LARP_STREAM_CAT_FLOOR_MB").ok().as_deref()) << 20
+    })
+}
+
+fn parse_pager_yield(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+fn pager_yield_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| parse_pager_yield(std::env::var("LARP_PAGER_YIELD").ok().as_deref()))
+}
+
+fn should_yield_on_refusal(consecutive: u32, enabled: bool) -> bool {
+    enabled && consecutive > 0 && consecutive % 64 == 0
+}
+
+thread_local! {
+    static CONSECUTIVE_REFUSALS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn note_budget_refusal() {
+    let n = CONSECUTIVE_REFUSALS.with(|c| {
+        let next = c.get().saturating_add(1);
+        c.set(next);
+        next
+    });
+    if should_yield_on_refusal(n, pager_yield_enabled()) {
+        std::thread::yield_now();
+    }
+}
+
+fn reset_budget_refusals() {
+    CONSECUTIVE_REFUSALS.with(|c| c.set(0));
+}
+
+/// Scales the title's ten category budgets down when `target_pool < own_pool`, keeping small
+/// categories (`0 < c <= small_floor_bytes`) intact whenever they fit so low-footprint pools
+/// avoid starvation while large pools absorb the reduction.
+fn scale_category_budgets(
+    own_pool: u64,
+    target_pool: u64,
+    cats: [u64; CATEGORIES],
+    small_floor_bytes: u64,
+) -> [u64; CATEGORIES] {
+    if own_pool == 0 || target_pool >= own_pool {
+        return cats;
+    }
+    let proportional = |cats: &[u64; CATEGORIES], num: u64, den: u64| -> [u64; CATEGORIES] {
+        std::array::from_fn(|i| {
+            ((u128::from(cats[i]) * u128::from(num) / u128::from(den)) as u64) & !0xFFFF
+        })
+    };
+    if small_floor_bytes == 0 {
+        return proportional(&cats, target_pool, own_pool);
+    }
+    let mut out = [0u64; CATEGORIES];
+    let mut protected_sum = 0u64;
+    let mut remaining_own = 0u64;
+    for (i, &c) in cats.iter().enumerate() {
+        if c > 0 && c <= small_floor_bytes {
+            let kept = c & !0xFFFF;
+            out[i] = kept;
+            protected_sum = protected_sum.saturating_add(kept);
+        } else if c > small_floor_bytes {
+            remaining_own = remaining_own.saturating_add(c);
+        }
+    }
+    if protected_sum > target_pool {
+        return proportional(&cats, target_pool, own_pool);
+    }
+    if remaining_own == 0 {
+        return out;
+    }
+    let remaining_target = target_pool.saturating_sub(protected_sum);
+    for (i, &c) in cats.iter().enumerate() {
+        if c > small_floor_bytes {
+            out[i] = if remaining_target >= remaining_own {
+                c & !0xFFFF
+            } else {
+                ((u128::from(c) * u128::from(remaining_target) / u128::from(remaining_own)) as u64)
+                    & !0xFFFF
+            };
+        }
+    }
+    out
+}
+
 fn lower_budget() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
     let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
@@ -248,17 +349,21 @@ fn lower_budget() {
         );
         return;
     }
+    let mut raw = [0u64; CATEGORIES];
+    for (i, r) in raw.iter_mut().enumerate() {
+        let at = (t.categories + i * 8) as *const u64;
+        // SAFETY: the title's ten budgets, eight bytes each, in its mapped image; its init thread
+        // is in the pager's init and nothing reads them before a hand-out.
+        *r = unsafe { at.read_volatile() };
+    }
+    let scaled = scale_category_budgets(own, asked, raw, stream_cat_floor_bytes());
     let mut categories = [[0u64; 2]; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {
         let at = (t.categories + i * 8) as *mut u64;
-        // SAFETY: the title's ten budgets, eight bytes each, in its mapped
-        // image; its init thread is in the pager's init and nothing reads
-        // them before a hand-out.
-        unsafe {
-            c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
-            at.write_volatile(c[1]);
-        }
+        c[0] = raw[i];
+        c[1] = scaled[i];
+        // SAFETY: as above.
+        unsafe { at.write_volatile(c[1]) };
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
@@ -711,12 +816,14 @@ impl State {
                 let slot = first_fit(s.used, n).expect("a page indexed by its longest free run has it");
                 s.used |= (((1u32 << n) - 1) as u16) << slot;
                 self.set_small(page, s);
+                reset_budget_refusals();
                 return Some(self.address(page) + slot as usize * SLOT);
             }
         }
         let asked = u64::from(n) * SLOT as u64;
         if t.used() == t.budget() {
             refuse(REFUSED_BUDGET, asked);
+            note_budget_refusal();
             return None;
         }
         self.settle();
@@ -733,6 +840,7 @@ impl State {
         self.counted += PAGE as u64;
         self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
         add(SMALL_PAGES, 1);
+        reset_budget_refusals();
         Some(self.address(page))
     }
 
@@ -841,6 +949,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     if t.used().wrapping_add(total) > t.budget() {
         t.starve();
         refuse(REFUSED_BUDGET, total);
+        note_budget_refusal();
         return false;
     }
     let mut g = state();
@@ -893,6 +1002,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     // SAFETY: as above; the title's map takes its first chunk's address as
     // its base (whatever +24 holds when the map is empty).
     unsafe { map.add(8).cast::<u64>().write_unaligned(map.add(24).cast::<u64>().read_unaligned()) };
+    reset_budget_refusals();
     true
 }
 
@@ -1052,6 +1162,14 @@ static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static BREACHES: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the arena committed now.
 static COMMITTED: AtomicU64 = AtomicU64::new(0);
+/// Cumulative session totals across `line()` resets for telemetry summary.
+static TOTAL_REFUSED_COUNT: AtomicU64 = AtomicU64::new(0);
+static TOTAL_REFUSED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Returns cumulative `(stream_refusals, stream_refused_bytes)` for `telemetry::summary_json()`.
+pub(crate) fn refusal_stats() -> (u64, u64) {
+    (TOTAL_REFUSED_COUNT.load(Relaxed), TOTAL_REFUSED_BYTES.load(Relaxed))
+}
 
 fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
@@ -1062,6 +1180,8 @@ fn add(i: usize, n: u64) {
 fn refuse(i: usize, bytes: u64) {
     add(i, 1);
     add(if i == REFUSED_BUDGET { REFUSED_BUDGET_BYTES } else { REFUSED_ROOM_BYTES }, bytes);
+    TOTAL_REFUSED_COUNT.fetch_add(1, Relaxed);
+    TOTAL_REFUSED_BYTES.fetch_add(bytes, Relaxed);
 }
 
 /// The shortest time between two INFO lines of refused hand-outs.
@@ -1421,5 +1541,67 @@ mod tests {
             r.note(t0 + REFUSALS_EVERY, Refused::default()),
             Some((refused(1, u64::MAX, 0, 0), Some(REFUSALS_EVERY)))
         );
+    }
+
+    #[test]
+    fn scale_category_budgets_protects_small_categories_and_respects_edge_cases() {
+        const MIB: u64 = 1 << 20;
+        let cats = [
+            1500 * MIB,
+            800 * MIB,
+            500 * MIB,
+            200 * MIB,
+            30 * MIB,
+            20 * MIB,
+            16 * MIB,
+            6 * MIB,
+            0,
+            0,
+        ];
+        let scaled = scale_category_budgets(3072 * MIB, 2048 * MIB, cats, 32 * MIB);
+        // Small categories (0 < c <= 32 MiB) stay untouched; large ones absorb reduction.
+        assert_eq!(scaled[4..8], [30 * MIB, 20 * MIB, 16 * MIB, 6 * MIB]);
+        assert!(scaled[0] < cats[0] && scaled[1] < cats[1]);
+        assert!(scaled.iter().sum::<u64>() <= 2048 * MIB);
+        assert!(scaled.iter().all(|&c| c & 0xFFFF == 0));
+
+        // Guard: own_pool == 0 or target_pool >= own_pool returns original array untouched.
+        assert_eq!(scale_category_budgets(0, 1024 * MIB, cats, 32 * MIB), cats);
+        assert_eq!(scale_category_budgets(2048 * MIB, 2048 * MIB, cats, 32 * MIB), cats);
+
+        // Guard: only small categories present (remaining_own == 0) must not divide by zero.
+        let small_only = [16 * MIB, 8 * MIB, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(
+            scale_category_budgets(100 * MIB, 64 * MIB, small_only, 32 * MIB),
+            small_only
+        );
+
+        // Guard: if protected sum exceeds target_pool, falls back to proportional scaling.
+        let all_small = [20 * MIB; CATEGORIES];
+        let fallback = scale_category_budgets(200 * MIB, 100 * MIB, all_small, 32 * MIB);
+        assert!(fallback.iter().sum::<u64>() <= 100 * MIB);
+        assert_eq!(fallback[0], 10 * MIB);
+
+        // Floor = 0 behaves identically to pure proportional scaling.
+        let no_floor = scale_category_budgets(3072 * MIB, 2048 * MIB, cats, 0);
+        assert!(no_floor[4] < cats[4]);
+    }
+
+    #[test]
+    fn pager_yield_cadence_and_env_parsers_work() {
+        assert_eq!(parse_cat_floor_mb(None), 32);
+        assert_eq!(parse_cat_floor_mb(Some("0")), 0);
+        assert_eq!(parse_cat_floor_mb(Some(" 64 ")), 64);
+
+        assert!(parse_pager_yield(None));
+        assert!(parse_pager_yield(Some("1")));
+        assert!(!parse_pager_yield(Some("0")));
+        assert!(!parse_pager_yield(Some("OFF")));
+
+        assert!(!should_yield_on_refusal(0, true));
+        assert!(!should_yield_on_refusal(63, true));
+        assert!(should_yield_on_refusal(64, true));
+        assert!(should_yield_on_refusal(128, true));
+        assert!(!should_yield_on_refusal(64, false));
     }
 }

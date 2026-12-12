@@ -388,11 +388,49 @@ pub(crate) struct Twin {
     /// their depth texture that nothing ever asked for.
     #[cfg(feature = "diagnostics")]
     asked: [std::sync::atomic::AtomicBool; 2],
+    /// Frame index of the most recent actual GPU UAV barrier/transition/pass-write
+    /// targeting this depth twin (not merely CPU descriptor creation).
+    pub(crate) last_used_frame: std::sync::atomic::AtomicU64,
+    /// `true` once any GPU command list has recorded a UAV dispatch/barrier/transition on this twin.
+    pub(crate) uav_dispatched: std::sync::atomic::AtomicBool,
+    /// Total committed bytes across `colour`, `through`, and `plane`.
+    live_bytes: u64,
+}
+
+impl Twin {
+    /// Records that a GPU command list actually wrote or transitioned this depth twin
+    /// as UAV (distinct from CPU descriptor creation).
+    pub(crate) fn note_uav_dispatch(&self) {
+        mark_uav_dispatched(
+            &self.uav_dispatched,
+            &self.last_used_frame,
+            crate::queue::presented(),
+            &DEPTH_TWIN_NEVER_WRITTEN,
+        );
+    }
+}
+
+fn mark_uav_dispatched(
+    dispatched: &std::sync::atomic::AtomicBool,
+    last_used_frame: &std::sync::atomic::AtomicU64,
+    frame: u64,
+    never_written: &std::sync::atomic::AtomicU64,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    last_used_frame.store(frame, Relaxed);
+    if !dispatched.swap(true, Relaxed) {
+        never_written.fetch_sub(1, Relaxed);
+    }
 }
 
 impl Drop for Twin {
     fn drop(&mut self) {
-        TWINS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        use std::sync::atomic::Ordering::Relaxed;
+        TWINS[0].fetch_sub(1, Relaxed);
+        DEPTH_TWIN_LIVE_BYTES.fetch_sub(self.live_bytes, Relaxed);
+        if !self.uav_dispatched.swap(true, Relaxed) {
+            DEPTH_TWIN_NEVER_WRITTEN.fetch_sub(1, Relaxed);
+        }
     }
 }
 
@@ -404,11 +442,23 @@ pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
 
 /// Lock-free telemetry counters for lazy depth-UAV twin backing (PR #2420):
 /// eligible textures created, eligible backing bytes, twins materialized on first use,
-/// and materialized bytes.
+/// materialized bytes, live committed twin bytes, and live twins never UAV-dispatched.
 static DEPTH_TWIN_ELIGIBLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DEPTH_TWIN_ELIGIBLE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DEPTH_TWIN_MATERIALIZED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DEPTH_TWIN_MATERIALIZED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DEPTH_TWIN_LIVE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DEPTH_TWIN_NEVER_WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Records an actual GPU UAV dispatch/barrier against `this`'s depth twin if one is materialized.
+pub(crate) fn note_twin_uav_dispatch(this: This) {
+    if this.is_null() {
+        return;
+    }
+    if let Some(twin) = host_side(this, false).and_then(|made| made.twin) {
+        twin.note_uav_dispatch();
+    }
+}
 
 /// Returns `(eligible_count, materialized_count, deferred_saved_bytes)` for `telemetry::summary_json()`.
 pub(crate) fn depth_twin_savings_stats() -> (u64, u64, u64) {
@@ -419,6 +469,15 @@ pub(crate) fn depth_twin_savings_stats() -> (u64, u64, u64) {
         .load(Relaxed)
         .saturating_sub(DEPTH_TWIN_MATERIALIZED_BYTES.load(Relaxed));
     (eligible, materialized, saved_bytes)
+}
+
+/// Returns `(live_bytes, never_written_count)` for `telemetry::summary_json()`.
+pub(crate) fn depth_twin_live_stats() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        DEPTH_TWIN_LIVE_BYTES.load(Relaxed),
+        DEPTH_TWIN_NEVER_WRITTEN.load(Relaxed),
+    )
 }
 
 /// Depth planes drawn from their twins by the pass since the last
@@ -533,7 +592,7 @@ fn twin_texture(
         return None;
     };
     crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
-    crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
+    crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Elevated);
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
@@ -541,7 +600,7 @@ fn twin_texture(
     // The buffer a stencil plane and its twin are copied through: as big
     // as the plane's mips and slices laid out for a copy (they follow the
     // depth plane's in the texture's subresources).
-    let (through, through_rows) = if stencil {
+    let (through, through_rows, through_bytes) = if stencil {
         // SAFETY: a live texture.
         let of = unsafe { depth.GetDesc() };
         let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
@@ -564,9 +623,9 @@ fn twin_texture(
             TWINS[1].fetch_add(1, Relaxed);
             return None;
         };
-        (Some(buffer), rows.into_boxed_slice())
+        (Some(buffer), rows.into_boxed_slice(), bytes.next_multiple_of(64 << 10))
     } else {
-        (None, Vec::new().into_boxed_slice())
+        (None, Vec::new().into_boxed_slice(), 0)
     };
     // The twin of the depth plane of a format with a stencil plane: R16
     // typeless (53) for the console's 16-bit depth-stencil formats (118 to
@@ -594,7 +653,7 @@ fn twin_texture(
         }
         texture.map(|texture| {
             crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
-            crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
+            crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Elevated);
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
@@ -603,14 +662,21 @@ fn twin_texture(
     } else {
         None
     };
+    let colour = std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS));
+    let live_bytes = colour.bytes + through_bytes + plane.as_ref().map_or(0, |p| p.bytes);
     TWINS[0].fetch_add(1, Relaxed);
+    DEPTH_TWIN_LIVE_BYTES.fetch_add(live_bytes, Relaxed);
+    DEPTH_TWIN_NEVER_WRITTEN.fetch_add(1, Relaxed);
     Some(std::sync::Arc::new(Twin {
-        colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
+        colour,
         through,
         through_rows,
         plane,
         #[cfg(feature = "diagnostics")]
         asked: Default::default(),
+        last_used_frame: std::sync::atomic::AtomicU64::new(0),
+        uav_dispatched: std::sync::atomic::AtomicBool::new(false),
+        live_bytes,
     }))
 }
 
@@ -3602,6 +3668,36 @@ mod depth_twin_tests {
     }
 
     #[test]
+    fn depth_twin_uav_dispatch_tracking_flips_once_and_never_underflows() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+        let dispatched = AtomicBool::new(false);
+        let last_used = AtomicU64::new(0);
+        let never_written = AtomicU64::new(1);
+
+        assert!(!dispatched.load(Relaxed));
+        assert_eq!(never_written.load(Relaxed), 1);
+
+        // First real UAV command flips dispatched and decrements never_written once.
+        mark_uav_dispatched(&dispatched, &last_used, 42, &never_written);
+        assert!(dispatched.load(Relaxed));
+        assert_eq!(last_used.load(Relaxed), 42);
+        assert_eq!(never_written.load(Relaxed), 0);
+
+        // Subsequent UAV commands update frame but must not underflow never_written.
+        mark_uav_dispatched(&dispatched, &last_used, 99, &never_written);
+        assert_eq!(last_used.load(Relaxed), 99);
+        assert_eq!(never_written.load(Relaxed), 0);
+
+        // Swap guard on Drop mirrors the one-shot decrement when never dispatched.
+        let never_used = AtomicBool::new(false);
+        let never_written2 = AtomicU64::new(1);
+        if !never_used.swap(true, Relaxed) {
+            never_written2.fetch_sub(1, Relaxed);
+        }
+        assert_eq!(never_written2.load(Relaxed), 0);
+    }
+
+    #[test]
     #[ignore = "requires D3D12 hardware with enhanced barriers and ray queries"]
     fn depth_twin_exists_before_the_first_uav_descriptor_or_copy() {
         use crate::descriptor::{View, host::HostHeap};
@@ -3646,6 +3742,9 @@ mod depth_twin_tests {
         let stencil_view = heap.make_held(0, &stencil).expect("stencil UAV before any barrier");
         let plane_view = heap.make_held(1, &depth_plane).expect("depth UAV before any barrier");
         let made = host_side(this, false).unwrap().twin.expect("backing published");
+        assert!(!made.uav_dispatched.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(depth_twin_live_stats().0 > 0);
+        assert!(depth_twin_live_stats().1 >= 1);
         assert_eq!(stencil_view.as_raw(), made.colour.texture.as_raw());
         assert_eq!(plane_view.as_raw(), made.plane.as_ref().unwrap().texture.as_raw());
         assert!(made.through.is_some());
@@ -3673,6 +3772,7 @@ mod depth_twin_tests {
         unsafe { list.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, DEPTH, 0, None) };
         crate::barriers::title_transition(&list, this as usize, u32::MAX, DEPTH_WRITE, UNORDERED);
         let made = host_side(this, false).unwrap().twin.expect("backing published at first transition");
+        assert!(made.uav_dispatched.load(std::sync::atomic::Ordering::Relaxed));
         assert!(made.through.is_none());
         assert_eq!(twin_resource(this).unwrap().as_raw(), made.colour.texture.as_raw());
         crate::barriers::title_transition(&list, this as usize, u32::MAX, UNORDERED, DEPTH_WRITE);

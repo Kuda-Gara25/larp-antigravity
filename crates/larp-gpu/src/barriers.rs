@@ -805,8 +805,10 @@ impl Read {
         if let Some(twin) = backing.twin {
             let [from, to] = r.layout;
             if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+                twin.note_uav_dispatch();
                 self.twins.push((true, at, twin, r.sub));
             } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+                twin.note_uav_dispatch();
                 self.twins.push((false, at, twin, r.sub));
             }
         }

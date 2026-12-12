@@ -304,16 +304,16 @@ impl Want {
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
-        // Gelombang 1 (Solusi 1.1): promote reusable write-only staging arenas into
+        // Gelombang 1 (Solusi 1.1) + v0.7.1: promote reusable write-only staging arenas into
         // budget-capped `D3D12_HEAP_TYPE_GPU_UPLOAD` (ReBAR) when VRAM is in Comfort/Warm
-        // tier and strictly within both the 80% VRAM headroom guard and ring budget cap.
+        // tier and within `cardmem::gpu_upload_room(bytes)` (target VRAM headroom) and ring cap.
         if !self.own && crate::perf_flags::opt_gpu_upload_rings() {
             let tier = crate::cardmem::governor_tier();
             let card_budget = crate::cardmem::figures().map(|f| f.budget);
             let budget = crate::perf_flags::gpu_upload_budget_bytes(card_budget);
             if tier <= 1
                 && budget >= bytes
-                && crate::cardmem::may_place(bytes)
+                && crate::cardmem::gpu_upload_room(bytes)
                 && try_reserve_gpu_upload(&GPU_UPLOAD_ARENA_BYTES, bytes, budget)
             {
                 let lease = GpuUploadLease { bytes };

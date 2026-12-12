@@ -78,16 +78,18 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped in Comfort tier (2.0 s).
 const IDLE_US: u64 = 2_000_000;
-/// Adaptive idle timeouts under Warm / Pressure / Emergency VRAM Governor tiers (Solusi 1.2).
-/// Tuned in v0.6-rc2 from 50-min live telemetry (raising Pressure 0.4s->0.75s & Emergency
-/// 0.25s->0.50s to eliminate 77% re-map thrashing at ~23 FPS).
-const IDLE_WARM_US: u64 = 1_000_000;
-const IDLE_PRESSURE_US: u64 = 750_000;
-const IDLE_EMERGENCY_US: u64 = 500_000;
-/// If a chunk is unmapped and re-requested within this window, protect it against
-/// aggressive re-eviction (ISCA 2019 anti-thrashing hysteresis).
-const REMAP_COOLDOWN_US: u64 = 3_000_000;
-/// Per-submission batch caps for idle unmaps so `UpdateTileMappings` never spikes frame time.
+/// Adaptive idle timeouts under Warm / Pressure / Emergency VRAM Governor tiers.
+/// v0.7.1 (S3-FIFO anti-thrashing): disable early eviction in Tier 1 Warm (`2.0s`), raise
+/// Pressure (`1.5s`) and Emergency (`1.0s`), and apply exponential backoff (`2s->4s->8s`;
+/// Emergency `1.5s->2.5s->4s`) when a chunk is re-mapped within `REMAP_COOLDOWN_US`.
+const IDLE_WARM_US: u64 = 2_000_000;
+const IDLE_PRESSURE_US: u64 = 1_500_000;
+const IDLE_EMERGENCY_US: u64 = 1_000_000;
+/// If a chunk is unmapped and re-requested within this window, escalate its protection level
+/// (ISCA 2019 / S3-FIFO anti-thrashing exponential backoff).
+const REMAP_COOLDOWN_US: u64 = 8_000_000;
+/// Per-submission batch caps for idle scans and unmaps so `UpdateTileMappings` stays O(1).
+const MAX_IDLE_SCANS: usize = 256;
 const MAX_IDLE_UNMAPS_PER_SEND: usize = 64;
 const MAX_IDLE_UNMAPS_EMERGENCY: usize = 128;
 
@@ -104,17 +106,18 @@ fn adaptive_idle_us(tier: u64, adaptive: bool) -> u64 {
     }
 }
 
-/// Effective idle timeout for an individual chunk, honoring anti-thrashing
-/// hysteresis across all tiers (`IDLE_US` in Tier 0..=2, `IDLE_WARM_US` 1.0s
-/// in Tier 3 Emergency so actively reused chunks stop ping-ponging).
-fn chunk_idle_timeout_us(tier: u64, adaptive: bool, thrash_protected: bool) -> u64 {
+/// Effective idle timeout for an individual chunk, honoring S3-FIFO exponential backoff
+/// (`thrash_level` `0..=3`: `2s -> 4s -> 8s` in Tier 0..=2, `1.5s -> 2.5s -> 4s` in Tier >= 3).
+fn chunk_idle_timeout_us(tier: u64, adaptive: bool, thrash_level: u8) -> u64 {
     if !adaptive {
         return IDLE_US;
     }
-    if thrash_protected {
-        return if tier >= 3 { IDLE_WARM_US } else { IDLE_US };
+    match thrash_level {
+        0 => adaptive_idle_us(tier, true),
+        1 => if tier >= 3 { 1_500_000 } else { 2_000_000 },
+        2 => if tier >= 3 { 2_500_000 } else { 4_000_000 },
+        _ => if tier >= 3 { 4_000_000 } else { 8_000_000 },
     }
-    adaptive_idle_us(tier, true)
 }
 
 /// Maximum number of idle chunks unmapped in a single `send()` call.
@@ -196,7 +199,7 @@ struct Chunk {
     tiles: crate::heaps::Tiles,
     mapped: bool,
     idle_at: Option<u64>,
-    thrash_protected: bool,
+    thrash_level: u8,
 }
 
 /// A buffer alive, by its id: its chunks with memory, by index. `dead`: its owner and spans are
@@ -207,8 +210,8 @@ struct Entry {
     width: u64,
     class: Class,
     chunks: BTreeMap<u32, Chunk>,
-    /// Recently unmapped chunk indices -> unmap timestamp (`now_us`) for anti-thrashing hysteresis.
-    recent_unmaps: HashMap<u32, u64>,
+    /// Recently unmapped chunk indices -> `(evicted_at_us, thrash_level)` for exponential backoff.
+    recent_unmaps: HashMap<u32, (u64, u8)>,
     dead: bool,
 }
 
@@ -441,14 +444,16 @@ impl Sparse {
             match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
                 Some(tiles) => {
                     let now = crate::host::now_us();
-                    let thrash_protected = entry
-                        .recent_unmaps
-                        .remove(&c)
-                        .is_some_and(|evicted_at| now.saturating_sub(evicted_at) <= REMAP_COOLDOWN_US);
-                    if thrash_protected {
-                        THRASH_SAVED.fetch_add(1, Ordering::Relaxed);
-                    }
-                    entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None, thrash_protected });
+                    let thrash_level = match entry.recent_unmaps.remove(&c) {
+                        Some((evicted_at, prev_level))
+                            if now.saturating_sub(evicted_at) <= REMAP_COOLDOWN_US =>
+                        {
+                            THRASH_SAVED.fetch_add(1, Ordering::Relaxed);
+                            prev_level.saturating_add(1).min(3)
+                        }
+                        _ => 0,
+                    };
+                    entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None, thrash_level });
                     to_map.insert((self.id, c));
                     HELD[self.class as usize].fetch_add(self.chunk, Ordering::Relaxed);
                 }
@@ -593,18 +598,23 @@ pub(crate) fn send(host: &crate::host::Host) {
         let min_timeout = adaptive_idle_us(tier, adaptive);
         let max_idle_unmaps = max_idle_unmaps_for_tier(tier, adaptive);
         let mut idle_unmaps = 0usize;
+        let mut scans = 0usize;
         let mut deferred: Vec<(u64, u64, u32)> = Vec::new();
         while let Some(&(at, id, c)) = idle.front() {
-            if at.saturating_add(min_timeout) > now || idle_unmaps >= max_idle_unmaps {
+            if at.saturating_add(min_timeout) > now
+                || idle_unmaps >= max_idle_unmaps
+                || scans >= MAX_IDLE_SCANS
+            {
                 break;
             }
+            scans += 1;
             idle.pop_front();
             let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
             let Some(k_ref) = e.chunks.get(&c) else { continue };
             if !(k_ref.mapped && k_ref.users == 0 && k_ref.idle_at == Some(at)) {
                 continue;
             }
-            let effective_timeout = chunk_idle_timeout_us(tier, adaptive, k_ref.thrash_protected);
+            let effective_timeout = chunk_idle_timeout_us(tier, adaptive, k_ref.thrash_level);
             if at.saturating_add(effective_timeout) > now {
                 deferred.push((at, id, c));
                 continue;
@@ -612,9 +622,10 @@ pub(crate) fn send(host: &crate::host::Host) {
             let Some(k) = e.chunks.remove(&c) else { continue };
             if adaptive {
                 if e.recent_unmaps.len() >= 256 {
-                    e.recent_unmaps.retain(|_, &mut evicted_at| now.saturating_sub(evicted_at) <= REMAP_COOLDOWN_US);
+                    e.recent_unmaps
+                        .retain(|_, &mut (evicted_at, _)| now.saturating_sub(evicted_at) <= REMAP_COOLDOWN_US);
                 }
-                e.recent_unmaps.insert(c, now);
+                e.recent_unmaps.insert(c, (now, k.thrash_level));
                 if effective_timeout < IDLE_US {
                     ADAPTIVE_UNMAPS.fetch_add(1, Ordering::Relaxed);
                 }
@@ -775,12 +786,18 @@ mod span_tests {
         assert_eq!(adaptive_idle_us(3, true), IDLE_EMERGENCY_US);
         assert_eq!(adaptive_idle_us(2, false), IDLE_US);
 
-        // Thrash-protected chunks stay at full 2.0s timeout in Tier 0..=2,
-        // and get 1.0s protection in Tier 3 Emergency to stop ping-pong thrashing.
-        assert_eq!(chunk_idle_timeout_us(1, true, true), IDLE_US);
-        assert_eq!(chunk_idle_timeout_us(2, true, true), IDLE_US);
-        assert_eq!(chunk_idle_timeout_us(3, true, true), IDLE_WARM_US);
-        assert_eq!(chunk_idle_timeout_us(2, false, false), IDLE_US);
+        // S3-FIFO exponential backoff by thrash_level (`0..=3`):
+        // Tier 0..=2: 2.0s -> 4.0s -> 8.0s; Tier >= 3: 1.5s -> 2.5s -> 4.0s.
+        assert_eq!(chunk_idle_timeout_us(1, true, 0), IDLE_WARM_US);
+        assert_eq!(chunk_idle_timeout_us(2, true, 0), IDLE_PRESSURE_US);
+        assert_eq!(chunk_idle_timeout_us(2, true, 1), 2_000_000);
+        assert_eq!(chunk_idle_timeout_us(2, true, 2), 4_000_000);
+        assert_eq!(chunk_idle_timeout_us(2, true, 3), 8_000_000);
+        assert_eq!(chunk_idle_timeout_us(3, true, 0), IDLE_EMERGENCY_US);
+        assert_eq!(chunk_idle_timeout_us(3, true, 1), 1_500_000);
+        assert_eq!(chunk_idle_timeout_us(3, true, 2), 2_500_000);
+        assert_eq!(chunk_idle_timeout_us(3, true, 3), 4_000_000);
+        assert_eq!(chunk_idle_timeout_us(2, false, 2), IDLE_US);
 
         assert_eq!(max_idle_unmaps_for_tier(0, false), usize::MAX);
         assert_eq!(max_idle_unmaps_for_tier(1, true), MAX_IDLE_UNMAPS_PER_SEND);

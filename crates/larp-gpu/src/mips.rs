@@ -1700,12 +1700,14 @@ impl Store {
             self.trim_to_limit(frame);
             return;
         };
-        // v0.5-rc2 WDDM-baseline-aware eviction: drop unused kept mips only on real VRAM spill
-        // (not normal ~1 GB D3D12 UPLOAD/READBACK non-local memory when dedicated VRAM has headroom).
+        let tier = crate::cardmem::governor_tier();
+        // Drop unused kept mips immediately when real VRAM spill occurs or as governor
+        // pressure escalates (`Tier 0 -> Tier 1 -> Tier 2 -> Tier 3`), bypassing
+        // fragmented free-block illusions inside D3D12MA heaps.
         if crate::cardmem::is_real_vram_spill(f, crate::cardmem::shared_spill_bytes()) {
             self.limit = 0;
         } else {
-            self.limit = kept_limit(f.target(), kept_cap());
+            self.limit = kept_limit_for_tier(f.target(), tier, kept_cap());
         }
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
@@ -1722,7 +1724,7 @@ impl Store {
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
-        while self.limit == 0 || self.kept_bytes > self.limit {
+        while (self.limit == 0 && !self.kept.is_empty()) || self.kept_bytes > self.limit {
             if self.drop_oldest(frame).is_none() {
                 break;
             }
@@ -1744,9 +1746,23 @@ impl Store {
     }
 }
 
-/// An explicit launch limit takes precedence over the target-based ceiling.
+/// Kept mip ceiling tiered by VRAM Governor pressure (`Tier 0 -> 1 -> 2 -> 3`);
+/// an explicit `LARP_KEPT_MIPS_MB` limit still takes precedence.
+fn kept_limit_for_tier(target: u64, tier: u64, cap: Option<u64>) -> u64 {
+    if let Some(explicit) = cap {
+        return explicit;
+    }
+    match tier {
+        0 => (target / 24).clamp(128 << 20, 512 << 20),
+        1 => (target / 48).clamp(64 << 20, 128 << 20),
+        2 => 32 << 20,
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
-    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+    kept_limit_for_tier(target, 0, cap)
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
@@ -1768,7 +1784,7 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{kept_limit, kept_limit_for_tier, parse_kept_cap};
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
@@ -1777,6 +1793,16 @@ mod kept_cap_tests {
         assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
+    }
+
+    #[test]
+    fn kept_limit_sheds_progressively_across_vram_governor_tiers() {
+        let target = 6187u64 << 20;
+        assert_eq!(kept_limit_for_tier(target, 0, None), (target / 24).clamp(128 << 20, 512 << 20));
+        assert_eq!(kept_limit_for_tier(target, 1, None), (target / 48).clamp(64 << 20, 128 << 20));
+        assert_eq!(kept_limit_for_tier(target, 2, None), 32 << 20);
+        assert_eq!(kept_limit_for_tier(target, 3, None), 0);
+        assert_eq!(kept_limit_for_tier(target, 3, Some(64 << 20)), 64 << 20);
     }
 
     #[test]
@@ -1801,6 +1827,21 @@ pub(crate) fn kept_bytes() -> u64 {
 /// (`Host::mips_send`).
 pub(crate) fn submission() {
     with_mips(|m| m.store.trim());
+}
+
+/// Immediately tightens kept-mip residency when `cardmem` escalates pressure tier.
+/// Uses `try_lock` so calling out from `cardmem::look` can never deadlock against a
+/// concurrent or enclosing `Store::trim()` call.
+pub(crate) fn trim_on_pressure(target: u64, tier: u64) {
+    let Ok(mut guard) = MIPS.try_lock() else {
+        return;
+    };
+    let Some(m) = guard.as_mut() else {
+        return;
+    };
+    let next_limit = kept_limit_for_tier(target, tier, kept_cap());
+    m.store.limit = m.store.limit.min(next_limit);
+    m.store.trim_to_limit(crate::frame::current());
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change

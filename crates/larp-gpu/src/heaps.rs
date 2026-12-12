@@ -49,19 +49,44 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
-/// A heap's size, and the largest buffer cut from one (larger ones are
-/// committed, as before).
-const HEAP: u64 = 128 << 20;
+/// Default heap size (`128 MiB` on `> 9 GiB`, `64 MiB` on `<= 9 GiB` 8 GB GPUs)
+/// and the largest buffer cut from one (`32 MiB`, always `<= heap_size()`).
+const DEFAULT_HEAP: u64 = 128 << 20;
+const SMALL_CARD_HEAP: u64 = 64 << 20;
 const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
+
+pub(crate) fn heap_size_for_card(physical_bytes: u64, env_mb: Option<&str>) -> u64 {
+    if let Some(mb) = env_mb.and_then(|s| s.trim().parse::<u64>().ok()) {
+        return mb.clamp(32, 256) << 20;
+    }
+    if physical_bytes > 0 && physical_bytes <= (9u64 << 30) {
+        SMALL_CARD_HEAP
+    } else {
+        DEFAULT_HEAP
+    }
+}
+
+fn heap_size() -> u64 {
+    static SIZE: OnceLock<u64> = OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
+        let env_val = std::env::var("LARP_HEAP_BLOCK_MB").ok();
+        heap_size_for_card(physical, env_val.as_deref())
+    })
+}
+
+fn release_empty_without_spare(kind: usize, tier: u64) -> bool {
+    kind == Kind::Card as usize && tier >= 2
+}
 
 /// Where a buffer's memory is and how it is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -94,8 +119,8 @@ struct Heap {
 }
 
 impl Heap {
-    fn empty(&self) -> bool {
-        self.free_bytes == HEAP
+    fn empty(&self, heap_bytes: u64) -> bool {
+        self.free_bytes == heap_bytes
     }
 }
 
@@ -166,8 +191,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
+    let heap_bytes = heap_size();
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: heap_bytes,
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -194,8 +220,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::made::at("heap of placed buffers", heap_bytes);
+    crate::hostmem::heap_of_pieces(kind.place(), heap_bytes);
     crate::residency::set_heap(
         device,
         &heap,
@@ -203,10 +229,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
+    if heap_bytes > len {
+        free.insert(len, heap_bytes - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let made = Heap { heap: heap.clone(), free, free_bytes: heap_bytes - len };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -232,6 +258,8 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
 fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
+    let heap_bytes = heap_size();
+    let tier = crate::cardmem::governor_tier();
     let released = {
         let mut pools = pools();
         let pool = &mut pools[kind];
@@ -249,8 +277,10 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(|h| h.empty(heap_bytes)));
+        if pool.heaps[heap].as_ref().is_some_and(|h| h.empty(heap_bytes))
+            && (release_empty_without_spare(kind, tier) || other_empty())
+        {
             pool.heaps[heap].take()
         } else {
             None
@@ -259,7 +289,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        crate::hostmem::heap_of_pieces_gone(place, heap_bytes);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -463,4 +493,25 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Kind, MOST, heap_size_for_card, release_empty_without_spare};
+
+    #[test]
+    fn card_heap_sizes_match_vram_tier_and_drop_spares_under_pressure() {
+        assert_eq!(heap_size_for_card(7956 << 20, None), 64 << 20);
+        assert!(heap_size_for_card(7956 << 20, None) >= MOST);
+        assert_eq!(heap_size_for_card(12u64 << 30, None), 128 << 20);
+        assert_eq!(heap_size_for_card(0, None), 128 << 20);
+        assert_eq!(heap_size_for_card(7956 << 20, Some("16")), 32 << 20);
+        assert_eq!(heap_size_for_card(7956 << 20, Some("512")), 256 << 20);
+
+        assert!(!release_empty_without_spare(Kind::Card as usize, 0));
+        assert!(!release_empty_without_spare(Kind::Card as usize, 1));
+        assert!(release_empty_without_spare(Kind::Card as usize, 2));
+        assert!(release_empty_without_spare(Kind::Card as usize, 3));
+        assert!(!release_empty_without_spare(Kind::Upload as usize, 3));
+    }
 }

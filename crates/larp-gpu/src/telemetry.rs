@@ -16,7 +16,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const BUILD_LABEL: &str = "Larp-Antigravity-0.7.0";
+const BUILD_LABEL: &str = "Larp-Antigravity-0.7.1";
 const STUTTER_THRESHOLD_US: u32 = 50_000;
 const MAX_INTERVAL_HISTORY: usize = 120_000;
 const MAX_HOTSPOT_ENTRIES: usize = 256;
@@ -481,6 +481,10 @@ impl SessionState {
         let (dt_eligible, dt_materialized, dt_saved_bytes) =
             crate::resource::depth_twin_savings_stats();
         let dt_saved_mb = dt_saved_bytes as f64 / (1024.0 * 1024.0);
+        let (dt_live_bytes, dt_never_written) = crate::resource::depth_twin_live_stats();
+        let dt_live_mb = dt_live_bytes as f64 / (1024.0 * 1024.0);
+        let (stream_refusals, stream_refused_bytes) = crate::pager::refusal_stats();
+        let stream_refused_mb = stream_refused_bytes as f64 / (1024.0 * 1024.0);
         let rr_active = crate::rr::asked();
         let cfg_upscaler = env_json_str("LARP_UPSCALER", "default");
         let cfg_scale = env_json_str("LARP_UPSCALER_SCALE", "default");
@@ -538,7 +542,7 @@ impl SessionState {
                 "  \"v06_wave2\": {{\"copy_memo_hits\":{},\"copy_memo_misses\":{},\"layout_cache_hits\":{},\"layout_cache_misses\":{},\"indirect_sig_hits\":{}}},\n",
                 "  \"v06_wave3\": {{\"licm_hoisted\":{},\"fast_math_simplified\":{},\"fast_shader_math\":{},\"rt_skip_procedural_sites\":{}}},\n",
                 "  \"v07_wave1\": {{\"placement_mode\":\"{}\",\"soft_cpuset_binds\":{},\"hard_affinity_binds\":{},\"sendprep_splits\":{},\"sendprep_groups\":{},\"telemetry_ecoqos\":{}}},\n",
-                "  \"v07_wave2\": {{\"shader_replace_usable\":{},\"shader_replace_applied\":{},\"shader_replace_refused\":{},\"foliage_6539_loaded\":{},\"foliage_64ea_loaded\":{},\"foliage_6539_applied\":{},\"foliage_64ea_applied\":{},\"depth_twin_eligible\":{},\"depth_twin_materialized\":{},\"depth_twin_saved_mb\":{:.1}}},\n",
+                "  \"v07_wave2\": {{\"shader_replace_usable\":{},\"shader_replace_applied\":{},\"shader_replace_refused\":{},\"foliage_6539_loaded\":{},\"foliage_64ea_loaded\":{},\"foliage_6539_applied\":{},\"foliage_64ea_applied\":{},\"depth_twin_eligible\":{},\"depth_twin_materialized\":{},\"depth_twin_saved_mb\":{:.1},\"depth_twin_live_mb\":{:.1},\"depth_twin_never_written\":{},\"stream_refusals\":{},\"stream_refused_mb\":{:.1}}},\n",
                 "  \"v07_wave3\": {{\"native_f16\":{},\"native_f16_ops\":{},\"remat_moved\":{},\"vec_loads_coalesced\":{}}},\n",
                 "  \"stall_breakdown\": {{\"pipeline_wait\":{},\"vram_spill\":{},\"frame_stall\":{}}},\n",
                 "  \"draw_buckets\": {{\"light\":{},\"medium\":{},\"dense\":{},\"extreme\":{}}},\n",
@@ -612,6 +616,10 @@ impl SessionState {
             dt_eligible,
             dt_materialized,
             dt_saved_mb,
+            dt_live_mb,
+            dt_never_written,
+            stream_refusals,
+            stream_refused_mb,
             native_f16,
             native_f16_converted,
             remat_moved,
@@ -940,7 +948,7 @@ mod tests {
         st.push_periodic(&sample, nvml, 48.5);
         let line = format_periodic_line(1_700_000_000_000, &sample, nvml, 48.5);
         assert!(line.contains("\"kind\":\"sample\""));
-        assert!(line.contains("\"build\":\"Larp-Antigravity-0.7.0\""));
+        assert!(line.contains("\"build\":\"Larp-Antigravity-0.7.1\""));
         assert!(line.contains("\"gpu_temp_c\":74"));
         assert!(line.contains("\"gpu_power_w\":95.2"));
         assert!(line.contains("\"io_mb_s\":48.5"));
@@ -953,6 +961,10 @@ mod tests {
         assert!(summary.contains("\"v07_wave2\": {"));
         assert!(summary.contains("\"foliage_6539_loaded\":"));
         assert!(summary.contains("\"depth_twin_saved_mb\":"));
+        assert!(summary.contains("\"depth_twin_live_mb\":"));
+        assert!(summary.contains("\"depth_twin_never_written\":"));
+        assert!(summary.contains("\"stream_refusals\":"));
+        assert!(summary.contains("\"stream_refused_mb\":"));
         assert!(summary.contains("\"v07_wave3\": {"));
         assert!(summary.contains("\"native_f16\":"));
         assert!(summary.contains("\"native_f16_ops\":"));

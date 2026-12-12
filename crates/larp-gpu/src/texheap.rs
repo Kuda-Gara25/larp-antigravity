@@ -39,6 +39,7 @@
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
@@ -52,6 +53,7 @@ unsafe extern "C" {
         desc: *const D3D12_RESOURCE_DESC,
         state: i32,
         grow: i32,
+        min_mem: i32,
         texture: *mut *mut c_void,
         bytes: *mut u64,
         how: *mut u32,
@@ -61,9 +63,26 @@ unsafe extern "C" {
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
 }
 
-/// The size of a heap of the pools': textures of up to this are cut from
-/// such heaps (the allocator's own default size for its heaps).
-pub(crate) const BLOCK: u64 = 64 << 20;
+/// Default pool block size (`64 MiB` on GPUs `> 9 GiB`, `32 MiB` on `<= 9 GiB`
+/// 8 GB cards to halve fragmentation holdback); `LARP_TEXHEAP_BLOCK_MB` overrides.
+pub(crate) const DEFAULT_BLOCK: u64 = 64 << 20;
+const SMALL_CARD_BLOCK: u64 = 32 << 20;
+static ACTIVE_BLOCK: AtomicU64 = AtomicU64::new(DEFAULT_BLOCK);
+
+pub(crate) fn block_size_for_card(physical_bytes: u64, env_mb: Option<&str>) -> u64 {
+    if let Some(mb) = env_mb.and_then(|s| s.trim().parse::<u64>().ok()) {
+        return mb.clamp(16, 128) << 20;
+    }
+    if physical_bytes > 0 && physical_bytes <= (9u64 << 30) {
+        SMALL_CARD_BLOCK
+    } else {
+        DEFAULT_BLOCK
+    }
+}
+
+pub(crate) fn block_bytes() -> u64 {
+    ACTIVE_BLOCK.load(Ordering::Relaxed)
+}
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
@@ -78,6 +97,9 @@ static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
         .get_or_init(|| {
+            let env_val = std::env::var("LARP_TEXHEAP_BLOCK_MB").ok();
+            let block = block_size_for_card(host.adapter_memory(), env_val.as_deref());
+            ACTIVE_BLOCK.store(block, Ordering::Relaxed);
             // SAFETY: plain queries and object creation; the allocator
             // holds the device and the adapter it is given.
             let made = unsafe {
@@ -85,7 +107,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
@@ -94,7 +116,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                          layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
+                        block >> 20
                     );
                     Some(allocator)
                 }
@@ -120,7 +142,9 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let block = block_bytes();
+    let grow = crate::cardmem::may_grow(block);
+    let min_mem = !grow || crate::cardmem::governor_tier() >= 1;
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -130,6 +154,7 @@ pub(crate) fn texture(
             desc,
             state.0,
             grow.into(),
+            min_mem.into(),
             &mut texture,
             &mut bytes,
             &mut how,
@@ -188,4 +213,20 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::block_size_for_card;
+
+    #[test]
+    fn block_size_uses_32mb_on_8gb_gpus_and_honors_clamped_override() {
+        assert_eq!(block_size_for_card(7956 << 20, None), 32 << 20);
+        assert_eq!(block_size_for_card(9u64 << 30, None), 32 << 20);
+        assert_eq!(block_size_for_card(12u64 << 30, None), 64 << 20);
+        assert_eq!(block_size_for_card(0, None), 64 << 20);
+        assert_eq!(block_size_for_card(7956 << 20, Some(" 48 ")), 48 << 20);
+        assert_eq!(block_size_for_card(7956 << 20, Some("4")), 16 << 20);
+        assert_eq!(block_size_for_card(7956 << 20, Some("256")), 128 << 20);
+    }
 }
