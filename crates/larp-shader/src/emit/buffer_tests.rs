@@ -1752,7 +1752,7 @@ mod gpu {
         let mut mag_fin = Vec::with_capacity(223_122);
         for h in 0u16..0x7C00 {
             let v0 = half_to_f32(h);
-            let v1 = half_to_f32(h + 1);
+            let v1 = if h == 0x7BFF { 0x4780_0000 } else { half_to_f32(h + 1) };
             let mid = ((f32::from_bits(v0) + f32::from_bits(v1)) * 0.5).to_bits();
             for x in [v0.saturating_sub(1), v0, v0 + 1, mid - 1, mid, mid + 1, v1 - 1] {
                 mag_fin.push(x.min(0x7F80_0000));
@@ -1771,23 +1771,28 @@ mod gpu {
         }
         mag_fin.sort_unstable();
         mag_fin.dedup();
-        // Top up deterministically across normal/subnormal exponents to reach 223,122 magnitudes.
-        let mut extra = Vec::with_capacity(223_122 - mag_fin.len() + 1024);
+        assert!(mag_fin.len() <= 223_122, "edge set exceeded 223,122: {}", mag_fin.len());
+        // Top up deterministically without displacing any sorted boundary/inf magnitudes.
+        let need = 223_122 - mag_fin.len();
+        let edges_len = mag_fin.len();
+        let mut seen_extra = std::collections::HashSet::with_capacity(need);
         let mut probe = 0x3880_0002u32;
-        while extra.len() < 40_000 {
-            if mag_fin.binary_search(&probe).is_err() {
-                extra.push(probe);
+        while seen_extra.len() < need {
+            if mag_fin[..edges_len].binary_search(&probe).is_err() {
+                seen_extra.insert(probe);
             }
-            probe = probe.wrapping_add(0x411);
+            probe = probe.wrapping_add(0x1_0411);
             if probe >= 0x7F80_0000 {
-                probe = 0x0080_0003;
+                probe = 0x0080_0003u32.wrapping_add((seen_extra.len() as u32) & 0xFF);
             }
         }
-        mag_fin.extend(extra);
-        mag_fin.sort_unstable();
-        mag_fin.dedup();
-        mag_fin.truncate(223_122);
+        mag_fin.extend(seen_extra);
         assert_eq!(mag_fin.len(), 223_122);
+        assert!(mag_fin.contains(&0x477F_EFFF), "expected 65520-1ulp edge");
+        assert!(mag_fin.contains(&0x477F_F000), "expected exact 65520 overflow tie edge");
+        assert!(mag_fin.contains(&0x477F_F001), "expected 65520+1ulp overflow edge");
+        assert!(mag_fin.contains(&0x477F_FFFF), "expected 65536-1ulp overflow edge");
+        assert!(mag_fin.contains(&0x7F80_0000), "expected +inf edge");
 
         // 2,059 unique NaN magnitudes × 2 signs = 4,118 cases.
         let mut mag_nan = Vec::with_capacity(2_059);
@@ -1822,5 +1827,46 @@ mod gpu {
         }
         assert_eq!(mismatches, 0, "native f16 RNE hardware mismatch count");
         eprintln!("hardware native f16 RNE verified: 446244 finite + 4118 NaN = 0 mismatches");
+    }
+
+    #[test]
+    fn dead_native_f16_conversion_clears_sfi0_flag_and_validates() {
+        struct ResetNativeF16(Option<bool>);
+        impl Drop for ResetNativeF16 {
+            fn drop(&mut self) {
+                lower::TEST_HOST_NATIVE_F16.set(self.0);
+            }
+        }
+        let _reset = ResetNativeF16(lower::TEST_HOST_NATIVE_F16.replace(Some(true)));
+
+        // Emit native f16 into dead v3, then overwrite v0 with v1 so drop_dead() removes all half/i16 ops.
+        let shader = build_cs_full(
+            &[vop1(0x00A, 3, vgpr(1)), vop1(0x001, 0, vgpr(1))],
+            false,
+            [1, 1, 1],
+            false,
+            true,
+            None,
+            |_| {},
+        );
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy)
+                .expect("dead native f16 shader must still validate through dxil.dll");
+        }
+        let parsed = crate::dxbc::Container::parse(&shader.dxil).expect("parse DXBC");
+        let sfi0 = u64::from_le_bytes(
+            parsed
+                .part(crate::dxbc::FourCC::SFI0)
+                .expect("SFI0")
+                .data
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(
+            sfi0 & 0x4_0000,
+            0,
+            "dead native f16 op removed by drop_dead must clear SFI0 0x40000"
+        );
     }
 }

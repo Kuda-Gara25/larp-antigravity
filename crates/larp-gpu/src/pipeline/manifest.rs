@@ -463,6 +463,10 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
 /// An input added to `build` is to be added here.
 fn translation_settings() -> [u8; 32] {
+    translation_settings_with(|name| std::env::var_os(name))
+}
+
+fn translation_settings_with(env_get: impl Fn(&str) -> Option<std::ffi::OsString>) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
     // The view heap's limits follow from the host's regions, known once
@@ -478,7 +482,7 @@ fn translation_settings() -> [u8; 32] {
     for name in larp_shader::SWITCHES {
         hash.update(&(name.len() as u64).to_le_bytes());
         hash.update(name.as_bytes());
-        match std::env::var_os(name) {
+        match env_get(name) {
             Some(value) => {
                 let value = value.as_encoded_bytes();
                 hash.update(&[1]);
@@ -651,6 +655,37 @@ mod tests {
                 .unwrap_or_else(|| panic!("{key}={value} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
         }
+    }
+
+    #[test]
+    fn toggling_native_f16_invalidates_translation_settings_and_warm_manifest() {
+        let unset = translation_settings_with(|_| None);
+        let disabled = translation_settings_with(|k| {
+            (k == "LARP_NATIVE_F16").then(|| OsString::from("0"))
+        });
+        let enabled = translation_settings_with(|k| {
+            (k == "LARP_NATIVE_F16").then(|| OsString::from("1"))
+        });
+        assert_ne!(unset, disabled, "setting LARP_NATIVE_F16=0 must alter translation_settings");
+        assert_ne!(disabled, enabled, "toggling LARP_NATIVE_F16 0<->1 must alter translation_settings");
+
+        struct ResetHostF16(bool);
+        impl Drop for ResetHostF16 {
+            fn drop(&mut self) {
+                larp_shader::emit::set_host_native_f16(self.0);
+            }
+        }
+        let _reset = ResetHostF16(larp_shader::emit::host_native_f16());
+        larp_shader::emit::set_host_native_f16(false);
+        let hw_off = translation_settings_with(|_| None);
+        larp_shader::emit::set_host_native_f16(true);
+        let hw_on = translation_settings_with(|_| None);
+        assert_ne!(hw_off, hw_on, "host_native_f16 capability bit must alter translation_settings");
+
+        let mut base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        base.env.extend(blob_env([(OsString::from("LARP_NATIVE_F16"), OsString::from("1"))].into_iter()));
+        assert_eq!(decode(&bytes, &base.identity()), None, "LARP_NATIVE_F16=1 must invalidate warm manifest");
     }
 
     /// No runtime knob, by name or prefix, leaves out of the identity a
