@@ -74,23 +74,62 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// `LARP_ASYNC_COMPUTE=1`: runs host queue [`COMPUTE`] as a true hardware
-/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (with matching compute allocators,
-/// compute command lists, and compute-legal enhanced barrier sanitization).
-/// Off by default (`D3D12_COMMAND_LIST_TYPE_DIRECT`) for maximum stability.
-pub(crate) fn async_compute() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_ASYNC_COMPUTE")
+/// Whether the front end (`apps/larp/src/subrender.rs`) patched the title's
+/// async-compute switch off because `>5` subrender recording threads are active.
+/// Stored outside `OnceLock` so ordering relative to early env reads never
+/// freezes a stale value.
+static TITLE_ASYNC_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records whether the title's own async-compute switch was disabled by the
+/// front end (`subrender::recording_threads`).
+pub fn set_title_async_compute_disabled(disabled: bool) {
+    TITLE_ASYNC_DISABLED.store(disabled, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn title_async_compute_disabled() -> bool {
+    TITLE_ASYNC_DISABLED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn env_async_compute_asked() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("LARP_ASYNC_COMPUTE")
             .ok()
             .as_deref()
             .map(str::trim)
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"));
-        if on {
-            tracing::info!("host queues: True Async Compute enabled (LARP_ASYNC_COMPUTE=1 -> D3D12_COMMAND_LIST_TYPE_COMPUTE)");
-        }
-        on
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
     })
+}
+
+/// Resolves `(active, suppressed)` for True Async Compute given whether
+/// `LARP_ASYNC_COMPUTE=1` was requested and whether `>5` subrender workers
+/// disabled the title's async compute switch.
+fn resolve_async_compute(env_asked: bool, title_disabled: bool) -> (bool, bool) {
+    (env_asked && !title_disabled, env_asked && title_disabled)
+}
+
+/// `LARP_ASYNC_COMPUTE=1`: runs host queue [`COMPUTE`] as a true hardware
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (with matching compute allocators,
+/// compute command lists, and compute-legal enhanced barrier sanitization),
+/// unless `>5` subrender workers patched the title's async compute switch off.
+/// Off by default (`D3D12_COMMAND_LIST_TYPE_DIRECT`) for maximum stability.
+pub(crate) fn async_compute() -> bool {
+    let (active, suppressed) = resolve_async_compute(env_async_compute_asked(), title_async_compute_disabled());
+    if active || suppressed {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            if active {
+                tracing::info!(
+                    "host queues: True Async Compute enabled (LARP_ASYNC_COMPUTE=1 -> D3D12_COMMAND_LIST_TYPE_COMPUTE)"
+                );
+            } else if suppressed {
+                tracing::info!(
+                    "host queues: LARP_ASYNC_COMPUTE=1 inactive because >5 subrender workers disabled title async compute; set LARP_SUBRENDER_WORKERS=5 to enable True Async Compute"
+                );
+            }
+        });
+    }
+    active
 }
 
 /// The D3D12 command list/queue type used for host queue [`COMPUTE`].
@@ -538,6 +577,15 @@ mod tests {
         assert_eq!(sanitize_compute_layout(4), LAYOUT_COMMON);
         assert_eq!(sanitize_compute_layout(19), LAYOUT_GENERIC_READ);
         assert_eq!(sanitize_compute_layout(LAYOUT_UNORDERED_ACCESS), LAYOUT_UNORDERED_ACCESS);
+    }
+
+    #[test]
+    fn resolve_async_compute_respects_subrender_override() {
+        use super::resolve_async_compute;
+        assert_eq!(resolve_async_compute(true, false), (true, false));
+        assert_eq!(resolve_async_compute(true, true), (false, true));
+        assert_eq!(resolve_async_compute(false, true), (false, false));
+        assert_eq!(resolve_async_compute(false, false), (false, false));
     }
 
     #[test]

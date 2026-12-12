@@ -270,6 +270,7 @@ impl Drop for Staged {
     fn drop(&mut self) {
         if let Some(heap) = heap() {
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
+            record_staged_slot_released(1);
         }
         // A running submission may still read it.
         if let Some(resource) = self.resource.take() {
@@ -470,10 +471,12 @@ impl Drop for Ended {
         if let Some(heap) = heap()
             && !slots.is_empty()
         {
+            let released = slots.len() as u64;
             for &slot in &slots {
                 heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
+            record_staged_slot_released(released);
         }
         drop(framed);
         // A running submission may still read them.
@@ -599,6 +602,28 @@ impl Drop for Live {
 /// the last [`LOG`] of them as (count after it, start, end).
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
+
+/// Lock-free live and peak occupancy of the `STAGED` descriptor region (`262_144` slots).
+static LIVE_STAGED_SLOTS: AtomicU64 = AtomicU64::new(0);
+static PEAK_STAGED_USED: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn record_staged_slot_acquired() {
+    let live = LIVE_STAGED_SLOTS.fetch_add(1, Relaxed) + 1;
+    PEAK_STAGED_USED.fetch_max(live, Relaxed);
+}
+
+#[inline]
+fn record_staged_slot_released(count: u64) {
+    if count > 0 {
+        LIVE_STAGED_SLOTS.fetch_sub(count, Relaxed);
+    }
+}
+
+/// Peak live occupancy observed in the `STAGED` descriptor region.
+pub(crate) fn peak_staged_used() -> u64 {
+    PEAK_STAGED_USED.load(Relaxed)
+}
 
 /// The host copy that answers for addresses in `[start, end)` may be
 /// another from now on (`crate::shadow`): the staged buffer views there
@@ -733,6 +758,48 @@ pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
         return None;
     }
     Some(log.iter().rev().skip_while(|c| c.0 > upto).take_while(|c| c.0 > after).map(|c| (c.1, c.2)).collect())
+}
+
+fn changes_in_deque(
+    log: &VecDeque<(u64, u64, u64)>,
+    after: u64,
+    upto: u64,
+    out: &mut [(u64, u64)],
+) -> Option<usize> {
+    if upto == after {
+        return Some(0);
+    }
+    if upto < after || upto - after > out.len() as u64 {
+        return None;
+    }
+    if log.front().is_none_or(|c| c.0 > after + 1) {
+        return None;
+    }
+    let mut n = 0usize;
+    for c in log.iter().rev().skip_while(|c| c.0 > upto).take_while(|c| c.0 > after) {
+        if n >= out.len() {
+            return None;
+        }
+        out[n] = (c.1, c.2);
+        n += 1;
+    }
+    Some(n)
+}
+
+/// Zero-heap-allocation counterpart of [`changes_in`]: copies all change ranges
+/// with sequence numbers in `(after, upto]` into `out`, returning the count written.
+/// Returns `Some(0)` without locking when `upto == after`, and `None` when
+/// `upto < after`, the delta exceeds `out.len()`, or [`CHANGES`] rotated past
+/// `after + 1`.
+pub(crate) fn changes_in_buf(after: u64, upto: u64, out: &mut [(u64, u64)]) -> Option<usize> {
+    if upto == after {
+        return Some(0);
+    }
+    if upto < after || upto - after > out.len() as u64 {
+        return None;
+    }
+    let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+    changes_in_deque(&log, after, upto, out)
 }
 
 /// A buffer view's host copy as `super::host::buffer_copy` resolved it: the
@@ -1797,6 +1864,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         }
         None => {
             with_mine(|m| m.slots.push(slot));
+            record_staged_slot_released(1);
             count(N::Refused + refused_kind(&view));
             return Err(Got::Refused(view));
         }
@@ -2026,6 +2094,7 @@ impl Mine {
         }
         let Some((resource, shift)) = super::host::make(&view, cpu(heap, slot)) else {
             self.slots.push(slot);
+            record_staged_slot_released(1);
             count(N::Refused + refused_kind(&view));
             return Err(Got::Refused(view));
         };
@@ -2069,6 +2138,7 @@ impl Mine {
     /// A staging slot: one of the thread's, or of a block newly taken.
     fn slot(&mut self, heap: &Heap) -> Option<u32> {
         if let Some(slot) = self.slots.pop() {
+            record_staged_slot_acquired();
             return Some(slot);
         }
         {
@@ -2092,7 +2162,9 @@ impl Mine {
             }
             self.slots.extend(first..first + BLOCK);
         }
-        self.slots.pop()
+        let slot = self.slots.pop()?;
+        record_staged_slot_acquired();
+        Some(slot)
     }
 }
 
@@ -2610,5 +2682,59 @@ mod ready_scratch_tests {
 
         let second = order.ready();
         assert!(second.capacity() >= capacity);
+    }
+
+    #[test]
+    fn changes_in_buf_returns_exact_ranges_and_none_on_overflow_or_rotation() {
+        let mut buf = [(0u64, 0u64); 32];
+
+        // Delta 0 returns Some(0) without locking.
+        let s0 = seq();
+        assert_eq!(changes_in_buf(s0, s0, &mut buf), Some(0));
+        // Inverted range returns None.
+        assert_eq!(changes_in_buf(s0.saturating_add(2), s0.saturating_add(1), &mut buf), None);
+
+        // Live delta <= 32 returns the exact recorded ranges (tolerant of concurrent tests).
+        let before = seq();
+        let r1 = (0x7F10_0000, 0x7F10_1000);
+        let r2 = (0x7F20_0000, 0x7F20_2000);
+        let r3 = (0x7F30_0000, 0x7F30_3000);
+        changed(r1.0, r1.1);
+        changed(r2.0, r2.1);
+        changed(r3.0, r3.1);
+        let after = seq();
+        let n = changes_in_buf(before, after, &mut buf).expect("3 changes fit in 32-slot buffer");
+        assert!(n >= 3);
+        assert!(buf[..n].contains(&r1));
+        assert!(buf[..n].contains(&r2));
+        assert!(buf[..n].contains(&r3));
+
+        // Delta larger than caller buffer returns None.
+        let mut tiny = [(0u64, 0u64); 2];
+        assert_eq!(changes_in_buf(before, after, &mut tiny), None);
+
+        // Delta > 32 against 32-slot buffer returns None.
+        let before33 = seq();
+        for i in 0..33u64 {
+            let base = 0x7F40_0000 + i * 0x1000;
+            changed(base, base + 0x100);
+        }
+        let after33 = seq();
+        assert_eq!(changes_in_buf(before33, after33, &mut buf), None);
+
+        // Rotation boundary on deterministic deque: front.0 == after + 1 succeeds,
+        // while front.0 > after + 1 (rotated past `after`) returns None.
+        let mut deque = VecDeque::new();
+        deque.push_back((101, 0x1000, 0x2000));
+        deque.push_back((102, 0x3000, 0x4000));
+        deque.push_back((103, 0x5000, 0x6000));
+        let mut out = [(0u64, 0u64); 8];
+        let count = changes_in_deque(&deque, 100, 102, &mut out).expect("unrotated range");
+        assert_eq!(count, 2);
+        assert_eq!(out[0], (0x3000, 0x4000));
+        assert_eq!(out[1], (0x1000, 0x2000));
+        assert_eq!(changes_in_deque(&deque, 99, 102, &mut out), None);
+        assert_eq!(changes_in_deque(&deque, 102, 102, &mut out), Some(0));
+        assert_eq!(changes_in_deque(&deque, 103, 102, &mut out), None);
     }
 }

@@ -30,9 +30,28 @@ use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
-/// Gelombang 2 (Solusi 2.1): direct-mapped thread-local cache for immutable
-/// `rage_desc_table_layout` entries (`(layout_addr, persistent) -> (count, entries)`).
-const LAYOUT_CACHE_SLOTS: usize = 256;
+/// Gelombang 2 (Masalah 5A): 2-way set-associative thread-local cache for immutable
+/// `rage_desc_table_layout` entries (`256 sets × 2 ways = 512` slots, 1-bit exact LRU).
+const LAYOUT_CACHE_SETS: usize = 256;
+
+/// Parses `LARP_LAYOUT_CACHE_WAYS` (`1` = direct-mapped rollback, `2` = default 2-way LRU).
+fn parse_layout_cache_ways(raw: Option<&str>) -> usize {
+    match raw.map(str::trim) {
+        Some("1") => 1,
+        _ => 2,
+    }
+}
+
+fn layout_cache_ways() -> usize {
+    static WAYS: OnceLock<usize> = OnceLock::new();
+    *WAYS.get_or_init(|| {
+        let ways = parse_layout_cache_ways(std::env::var("LARP_LAYOUT_CACHE_WAYS").ok().as_deref());
+        if ways == 1 {
+            tracing::info!("descriptor tables: LARP_LAYOUT_CACHE_WAYS=1 (direct-mapped fallback)");
+        }
+        ways
+    })
+}
 
 static LAYOUT_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 static LAYOUT_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
@@ -49,41 +68,91 @@ struct CachedLayout {
     entries: Box<[u32]>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
+struct LayoutSet {
+    ways: [Option<CachedLayout>; 2],
+    victim: u8,
+}
+
 struct LayoutCache {
-    slots: Vec<Option<CachedLayout>>,
+    sets: Vec<LayoutSet>,
+    ways_limit: usize,
+}
+
+impl Default for LayoutCache {
+    fn default() -> Self {
+        Self { sets: Vec::new(), ways_limit: 2 }
+    }
 }
 
 impl LayoutCache {
-    fn slot_index(layout: u64, persistent: bool) -> usize {
-        let h = (layout ^ (layout >> 17) ^ u64::from(persistent)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        ((h >> 56) as usize) & (LAYOUT_CACHE_SLOTS - 1)
+    fn with_ways(ways_limit: usize) -> Self {
+        Self { sets: Vec::new(), ways_limit: ways_limit.clamp(1, 2) }
     }
 
-    fn get(&self, layout: u64, persistent: bool, out: &mut Vec<u32>) -> Option<u32> {
-        let entry = self.slots.get(Self::slot_index(layout, persistent)).and_then(Option::as_ref)?;
-        if entry.key == (layout, persistent) {
-            out.extend_from_slice(&entry.entries);
-            return Some(entry.count);
+    fn set_index(layout: u64, persistent: bool) -> usize {
+        let h = (layout ^ (layout >> 17) ^ u64::from(persistent)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        ((h >> 56) as usize) & (LAYOUT_CACHE_SETS - 1)
+    }
+
+    fn get(&mut self, layout: u64, persistent: bool, out: &mut Vec<u32>) -> Option<u32> {
+        let idx = Self::set_index(layout, persistent);
+        let set = self.sets.get_mut(idx)?;
+        let limit = self.ways_limit.min(2);
+        for w in 0..limit {
+            if let Some(entry) = &set.ways[w]
+                && entry.key == (layout, persistent)
+            {
+                if limit == 2 {
+                    set.victim = (1 - w) as u8;
+                }
+                out.extend_from_slice(&entry.entries);
+                return Some(entry.count);
+            }
         }
         None
     }
 
     fn put(&mut self, layout: u64, persistent: bool, count: u32, entries: &[u32]) {
-        if self.slots.is_empty() {
-            self.slots = vec![None; LAYOUT_CACHE_SLOTS];
+        if self.sets.is_empty() {
+            self.sets = vec![LayoutSet::default(); LAYOUT_CACHE_SETS];
         }
-        let idx = Self::slot_index(layout, persistent);
-        self.slots[idx] = Some(CachedLayout {
+        let idx = Self::set_index(layout, persistent);
+        let set = &mut self.sets[idx];
+        let item = CachedLayout {
             key: (layout, persistent),
             count,
             entries: entries.to_vec().into_boxed_slice(),
-        });
+        };
+        if self.ways_limit <= 1 {
+            set.ways[0] = Some(item);
+            set.victim = 0;
+            return;
+        }
+        for w in 0..2 {
+            if let Some(existing) = &set.ways[w]
+                && existing.key == (layout, persistent)
+            {
+                set.ways[w] = Some(item);
+                set.victim = (1 - w) as u8;
+                return;
+            }
+        }
+        for w in 0..2 {
+            if set.ways[w].is_none() {
+                set.ways[w] = Some(item);
+                set.victim = (1 - w) as u8;
+                return;
+            }
+        }
+        let v = (set.victim as usize) & 1;
+        set.ways[v] = Some(item);
+        set.victim = (1 - v) as u8;
     }
 }
 
 thread_local! {
-    static LAYOUT_CACHE: RefCell<LayoutCache> = const { RefCell::new(LayoutCache { slots: Vec::new() }) };
+    static LAYOUT_CACHE: RefCell<LayoutCache> = RefCell::new(LayoutCache::with_ways(layout_cache_ways()));
 }
 
 /// What describes a table bound by address.
@@ -181,7 +250,7 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     }
     let cache_on = crate::perf_flags::opt_desc_dirty_cache();
     if cache_on {
-        if let Some(cached_count) = LAYOUT_CACHE.with_borrow(|c| c.get(layout, persistent, out)) {
+        if let Some(cached_count) = LAYOUT_CACHE.with_borrow_mut(|c| c.get(layout, persistent, out)) {
             LAYOUT_CACHE_HITS.fetch_add(1, Relaxed);
             return Some(cached_count);
         }
@@ -557,7 +626,7 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod wave2_layout_cache_tests {
-    use super::LayoutCache;
+    use super::{LayoutCache, parse_layout_cache_ways};
 
     #[test]
     fn empty_cache_returns_none_without_panicking_and_hits_after_put() {
@@ -584,5 +653,57 @@ mod wave2_layout_cache_tests {
         assert_eq!(cache.get(layout, true, &mut out_p), Some(12));
         assert_eq!(out_t, vec![10, 20]);
         assert_eq!(out_p, vec![30, 40, 50]);
+    }
+
+    #[test]
+    fn layout_cache_2way_retains_two_colliding_layouts_with_lru_replacement() {
+        assert_eq!(parse_layout_cache_ways(None), 2);
+        assert_eq!(parse_layout_cache_ways(Some("2")), 2);
+        assert_eq!(parse_layout_cache_ways(Some("1")), 1);
+        assert_eq!(parse_layout_cache_ways(Some(" 1 ")), 1);
+
+        // Find 3 distinct addresses colliding into the same set index.
+        let target_set = LayoutCache::set_index(0x1400_0000, false);
+        let mut colliding = Vec::new();
+        let mut addr = 0x1400_0000u64;
+        while colliding.len() < 3 {
+            if LayoutCache::set_index(addr, false) == target_set {
+                colliding.push(addr);
+            }
+            addr += 0x40;
+        }
+        let (k1, k2, k3) = (colliding[0], colliding[1], colliding[2]);
+
+        // 2-way retains both colliding keys simultaneously.
+        let mut cache = LayoutCache::with_ways(2);
+        cache.put(k1, false, 4, &[1, 2]);
+        cache.put(k2, false, 6, &[3, 4]);
+
+        let mut out = Vec::new();
+        assert_eq!(cache.get(k1, false, &mut out), Some(4));
+        assert_eq!(out, vec![1, 2]);
+        out.clear();
+        assert_eq!(cache.get(k2, false, &mut out), Some(6));
+        assert_eq!(out, vec![3, 4]);
+
+        // Touch k1 so k1 becomes MRU and k2 becomes LRU victim.
+        out.clear();
+        assert_eq!(cache.get(k1, false, &mut out), Some(4));
+
+        // Inserting k3 into the same set evicts k2 (LRU) and keeps k1 (MRU).
+        cache.put(k3, false, 8, &[5, 6]);
+        out.clear();
+        assert_eq!(cache.get(k2, false, &mut out), None);
+        assert_eq!(cache.get(k1, false, &mut out), Some(4));
+        out.clear();
+        assert_eq!(cache.get(k3, false, &mut out), Some(8));
+
+        // 1-way rollback behaves strictly direct-mapped.
+        let mut one_way = LayoutCache::with_ways(1);
+        one_way.put(k1, false, 4, &[1]);
+        one_way.put(k2, false, 6, &[2]);
+        out.clear();
+        assert_eq!(one_way.get(k1, false, &mut out), None);
+        assert_eq!(one_way.get(k2, false, &mut out), Some(6));
     }
 }

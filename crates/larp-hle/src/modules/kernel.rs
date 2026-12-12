@@ -379,13 +379,24 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
     Some(std::ptr::null_mut())
 }
 
+/// Returns true for known-benign optional Windows host DLLs probed by the
+/// title's third-party middleware (e.g. RPC runtime) that are expected to stay
+/// outside the console host policy and need not spam `WARN` every session.
+fn is_benign_optional_host_dll(lower_file: &str) -> bool {
+    matches!(lower_file, "rpcrt4.dll")
+}
+
 /// Logs a DLL name the title is refused, once.
 fn refuse(file: &str) {
     static REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let file = file.to_ascii_lowercase();
     let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
     if !refused.contains(&file) {
-        tracing::warn!(dll = file, "host DLL: outside the host policy, refused");
+        if is_benign_optional_host_dll(&file) {
+            tracing::debug!(dll = file, "host DLL: optional Windows DLL outside host policy, refused");
+        } else {
+            tracing::warn!(dll = file, "host DLL: outside the host policy, refused");
+        }
         refused.push(file);
     }
 }
@@ -631,5 +642,19 @@ mod host {
             .map(|&f| larp_loader::locate(f as usize))
             .collect();
         names.join(" < ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_benign_optional_host_dll;
+
+    #[test]
+    fn benign_optional_dll_classification_matches_only_rpcrt4() {
+        assert!(is_benign_optional_host_dll("rpcrt4.dll"));
+        assert!(!is_benign_optional_host_dll("RPCRT4.DLL"));
+        assert!(!is_benign_optional_host_dll("wininet.dll"));
+        assert!(!is_benign_optional_host_dll("urlmon.dll"));
+        assert!(!is_benign_optional_host_dll(""));
     }
 }

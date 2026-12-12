@@ -140,8 +140,9 @@ pub(crate) fn gpu_upload_budget_bytes(card_budget_bytes: Option<u64>) -> u64 {
 }
 
 /// Adaptive or explicit group count for `sendprep::plan_bounds` (`LARP_SENDPREP_PARTS`):
-/// unset/`auto` picks `1` below weight 96, `2` for `96..512`, and `3` for `>= 512`;
-/// `1`/`off`/`false` disables splitting; numeric `2..=8` forces that group target.
+/// unset/`auto` picks `1` below weight 96, `2` for `96..256`, `3` for `256..640`,
+/// and `4` for `>= 640`; `1`/`off`/`false` disables splitting; numeric `2..=8`
+/// forces that group target.
 pub(crate) fn parse_sendprep_parts(env_val: Option<&str>, total_weight: u64) -> usize {
     if let Some(raw) = env_val.map(str::trim).filter(|s| !s.is_empty()) {
         if raw.eq_ignore_ascii_case("off")
@@ -156,10 +157,12 @@ pub(crate) fn parse_sendprep_parts(env_val: Option<&str>, total_weight: u64) -> 
     }
     if total_weight < 96 {
         1
-    } else if total_weight < 512 {
+    } else if total_weight < 256 {
         2
-    } else {
+    } else if total_weight < 640 {
         3
+    } else {
+        4
     }
 }
 
@@ -208,10 +211,13 @@ mod tests {
 
     #[test]
     fn sendprep_parts_scales_adaptively_and_respects_override() {
-        assert_eq!(parse_sendprep_parts(None, 80), 1);
-        assert_eq!(parse_sendprep_parts(None, 160), 2);
-        assert_eq!(parse_sendprep_parts(None, 512), 3);
-        assert_eq!(parse_sendprep_parts(Some("auto"), 700), 3);
+        assert_eq!(parse_sendprep_parts(None, 95), 1);
+        assert_eq!(parse_sendprep_parts(None, 96), 2);
+        assert_eq!(parse_sendprep_parts(None, 255), 2);
+        assert_eq!(parse_sendprep_parts(None, 256), 3);
+        assert_eq!(parse_sendprep_parts(None, 639), 3);
+        assert_eq!(parse_sendprep_parts(None, 640), 4);
+        assert_eq!(parse_sendprep_parts(Some("auto"), 700), 4);
         assert_eq!(parse_sendprep_parts(Some("off"), 700), 1);
         assert_eq!(parse_sendprep_parts(Some("1"), 700), 1);
         assert_eq!(parse_sendprep_parts(Some(" 4 "), 200), 4);

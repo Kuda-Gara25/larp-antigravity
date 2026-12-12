@@ -26,15 +26,20 @@ const MAX_PARTS: usize = 8;
 /// Minimum total submission weight before splitting is worthwhile.
 const MIN_WEIGHT: u64 = 96;
 /// Maximum failed cut checks before sending the remainder as one group.
-const MAX_TRIES: usize = 4;
+const MAX_TRIES: usize = 6;
 
 static SENDPREP_SPLITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SENDPREP_GROUPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SENDPREP_3PLUS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Returns `(adaptive_splits_triggered, total_groups_dispatched_when_split)` for telemetry.
-pub(crate) fn wave1_stats() -> (u64, u64) {
+/// Returns `(adaptive_splits_triggered, total_groups_dispatched_when_split, splits_with_3plus_groups)` for telemetry.
+pub(crate) fn wave1_stats() -> (u64, u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    (SENDPREP_SPLITS.load(Relaxed), SENDPREP_GROUPS.load(Relaxed))
+    (
+        SENDPREP_SPLITS.load(Relaxed),
+        SENDPREP_GROUPS.load(Relaxed),
+        SENDPREP_3PLUS.load(Relaxed),
+    )
 }
 
 fn target_parts(total_weight: u64) -> usize {
@@ -264,8 +269,12 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     };
     if bounds.len() > 2 {
         use std::sync::atomic::Ordering::Relaxed;
+        let groups = (bounds.len() - 1) as u64;
         SENDPREP_SPLITS.fetch_add(1, Relaxed);
-        SENDPREP_GROUPS.fetch_add((bounds.len() - 1) as u64, Relaxed);
+        SENDPREP_GROUPS.fetch_add(groups, Relaxed);
+        if groups >= 3 {
+            SENDPREP_3PLUS.fetch_add(1, Relaxed);
+        }
     }
     for pair in bounds.windows(2) {
         let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]]);
@@ -335,5 +344,38 @@ mod tests {
             .collect();
         let bounds = plan_bounds(&sums);
         assert_eq!(bounds, vec![0, 4, 8, 12]);
+    }
+
+    #[test]
+    fn splits_medium_and_heavy_lists_into_three_and_four_groups() {
+        // Total weight = 300 (in 256..640) -> 3 groups.
+        let med: Vec<Summary> = (0..12)
+            .map(|_| Summary { weight: 25, ..Default::default() })
+            .collect();
+        assert_eq!(plan_bounds(&med), vec![0, 4, 8, 12]);
+
+        // Total weight = 640 (>= 640) -> 4 groups.
+        let heavy: Vec<Summary> = (0..16)
+            .map(|_| Summary { weight: 40, ..Default::default() })
+            .collect();
+        assert_eq!(plan_bounds(&heavy), vec![0, 4, 8, 12, 16]);
+    }
+
+    #[test]
+    fn plan_bounds_survives_up_to_five_blocked_cuts_with_max_tries_six() {
+        // Total weight = 240 -> 2 groups, first candidate cut at j = 6.
+        // Putting a shared non-carded refresh on sums[0] and sums[10] blocks
+        // j = 6, 7, 8, 9, 10 (5 failed cuts); MAX_TRIES = 6 must still reach j = 11.
+        let mut sums: Vec<Summary> = (0..12)
+            .map(|_| Summary { weight: 20, ..Default::default() })
+            .collect();
+        sums[0].non_carded_refreshes.push(0xDDD);
+        sums[10].non_carded_refreshes.push(0xDDD);
+        assert_eq!(plan_bounds(&sums), vec![0, 11, 12]);
+
+        // Blocking all 6 candidate cuts (j = 6..=11) hits MAX_TRIES = 6 and gives up cleanly.
+        sums[10].non_carded_refreshes.clear();
+        sums[11].non_carded_refreshes.push(0xDDD);
+        assert_eq!(plan_bounds(&sums), vec![0, 12]);
     }
 }

@@ -793,5 +793,6 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
+    larp_gpu::queues::set_title_async_compute_disabled(true);
     Ok(s.replay.len())
 }

@@ -16,7 +16,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const BUILD_LABEL: &str = "Larp-Antigravity-0.7.1";
+const BUILD_LABEL: &str = "Larp-Antigravity-0.7.1-g2";
 const STUTTER_THRESHOLD_US: u32 = 50_000;
 const MAX_INTERVAL_HISTORY: usize = 120_000;
 const MAX_HOTSPOT_ENTRIES: usize = 256;
@@ -457,7 +457,10 @@ impl SessionState {
         let (sparse_adaptive_unmaps, sparse_thrash_saved) = crate::sparse::wave1_stats();
         let (gpu_upload_promoted, gpu_upload_fallbacks, gpu_upload_live_bytes) = crate::staging::wave1_stats();
         let barriers_coalesced = crate::barriers::wave1_coalesced();
-        let (copy_memo_hits, copy_memo_misses) = crate::descriptor::host::wave2_copy_memo_stats();
+        let (copy_memo_hits, copy_memo_misses, copy_memo_range_saved) =
+            crate::descriptor::host::wave2_copy_memo_stats();
+        let (empty_views_staged, peak_singles_used, peak_staged_used) =
+            crate::descriptor::host::wave2_descriptor_stats();
         let (layout_cache_hits, layout_cache_misses) = crate::tablefill::wave2_layout_cache_stats();
         let indirect_sig_hits = crate::draw::wave2_indirect_sig_hits();
         let (licm_hoisted, fast_math_simplified) = larp_shader::emit::opt_stats();
@@ -467,7 +470,7 @@ impl SessionState {
         let native_f16 = larp_shader::emit::native_f16_enabled();
         let placement_mode = placement_mode_name();
         let (soft_cpuset_binds, hard_affinity_binds) = placement_bind_counts();
-        let (sendprep_splits, sendprep_groups) = crate::host::sendprep::wave1_stats();
+        let (sendprep_splits, sendprep_groups, sendprep_3plus_splits) = crate::host::sendprep::wave1_stats();
         let telemetry_ecoqos = telemetry_ecoqos_enabled();
         let (
             sr_usable,
@@ -539,9 +542,9 @@ impl SessionState {
                 "  \"queue_submits\": {{\"graphics\":{},\"compute\":{},\"compute_waits\":{}}},\n",
                 "  \"pipeline_pack\": {{\"hits\":{},\"misses\":{},\"entries\":{}}},\n",
                 "  \"v06_wave1\": {{\"sparse_adaptive_unmaps\":{},\"sparse_thrash_saved\":{},\"gpu_upload_promoted\":{},\"gpu_upload_fallbacks\":{},\"gpu_upload_live_mb\":{},\"barriers_coalesced\":{}}},\n",
-                "  \"v06_wave2\": {{\"copy_memo_hits\":{},\"copy_memo_misses\":{},\"layout_cache_hits\":{},\"layout_cache_misses\":{},\"indirect_sig_hits\":{}}},\n",
+                "  \"v06_wave2\": {{\"copy_memo_hits\":{},\"copy_memo_misses\":{},\"layout_cache_hits\":{},\"layout_cache_misses\":{},\"indirect_sig_hits\":{},\"copy_memo_range_saved\":{},\"empty_views_staged\":{},\"peak_singles_used\":{},\"peak_staged_used\":{}}},\n",
                 "  \"v06_wave3\": {{\"licm_hoisted\":{},\"fast_math_simplified\":{},\"fast_shader_math\":{},\"rt_skip_procedural_sites\":{}}},\n",
-                "  \"v07_wave1\": {{\"placement_mode\":\"{}\",\"soft_cpuset_binds\":{},\"hard_affinity_binds\":{},\"sendprep_splits\":{},\"sendprep_groups\":{},\"telemetry_ecoqos\":{}}},\n",
+                "  \"v07_wave1\": {{\"placement_mode\":\"{}\",\"soft_cpuset_binds\":{},\"hard_affinity_binds\":{},\"sendprep_splits\":{},\"sendprep_groups\":{},\"sendprep_3plus_splits\":{},\"telemetry_ecoqos\":{}}},\n",
                 "  \"v07_wave2\": {{\"shader_replace_usable\":{},\"shader_replace_applied\":{},\"shader_replace_refused\":{},\"foliage_6539_loaded\":{},\"foliage_64ea_loaded\":{},\"foliage_6539_applied\":{},\"foliage_64ea_applied\":{},\"depth_twin_eligible\":{},\"depth_twin_materialized\":{},\"depth_twin_saved_mb\":{:.1},\"depth_twin_live_mb\":{:.1},\"depth_twin_never_written\":{},\"stream_refusals\":{},\"stream_refused_mb\":{:.1}}},\n",
                 "  \"v07_wave3\": {{\"native_f16\":{},\"native_f16_ops\":{},\"remat_moved\":{},\"vec_loads_coalesced\":{}}},\n",
                 "  \"stall_breakdown\": {{\"pipeline_wait\":{},\"vram_spill\":{},\"frame_stall\":{}}},\n",
@@ -596,6 +599,10 @@ impl SessionState {
             layout_cache_hits,
             layout_cache_misses,
             indirect_sig_hits,
+            copy_memo_range_saved,
+            empty_views_staged,
+            peak_singles_used,
+            peak_staged_used,
             licm_hoisted,
             fast_math_simplified,
             fast_shader_math,
@@ -605,6 +612,7 @@ impl SessionState {
             hard_affinity_binds,
             sendprep_splits,
             sendprep_groups,
+            sendprep_3plus_splits,
             telemetry_ecoqos,
             sr_usable,
             sr_applied,
@@ -820,6 +828,36 @@ fn apply_telemetry_ecoqos() {
 #[cfg(not(windows))]
 fn apply_telemetry_ecoqos() {}
 
+fn parse_telemetry_append(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|v| {
+        v.eq_ignore_ascii_case("1")
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+/// Opens `telemetry.jsonl` for the current session. When `append_mode` is
+/// false (default, `LARP_TELEMETRY_APPEND` unset/0), a non-empty existing
+/// `telemetry.jsonl` is rotated to `telemetry.prev.jsonl` and a fresh
+/// truncated file is created.
+fn open_session_jsonl(dir: &Path, append_mode: bool) -> std::io::Result<fs::File> {
+    let jsonl_path = dir.join("telemetry.jsonl");
+    if append_mode {
+        return OpenOptions::new().create(true).append(true).open(&jsonl_path);
+    }
+    if fs::metadata(&jsonl_path).is_ok_and(|m| m.len() > 0) {
+        let prev_path = dir.join("telemetry.prev.jsonl");
+        let _ = fs::remove_file(&prev_path);
+        let _ = fs::rename(&jsonl_path, &prev_path);
+    }
+    OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&jsonl_path)
+}
+
 fn sender() -> Option<&'static SyncSender<TelemetryEvent>> {
     if cfg!(test) {
         return None;
@@ -830,8 +868,8 @@ fn sender() -> Option<&'static SyncSender<TelemetryEvent>> {
         if fs::create_dir_all(&dir).is_err() {
             return None;
         }
-        let jsonl_path = dir.join("telemetry.jsonl");
-        let file = OpenOptions::new().create(true).append(true).open(&jsonl_path).ok()?;
+        let append_mode = parse_telemetry_append(std::env::var("LARP_TELEMETRY_APPEND").ok().as_deref());
+        let file = open_session_jsonl(&dir, append_mode).ok()?;
         let (tx, rx) = mpsc::sync_channel::<TelemetryEvent>(2048);
         let dir_for_thread = dir.clone();
         let spawn = thread::Builder::new().name("larp-telemetry".into()).spawn(move || {
@@ -948,7 +986,7 @@ mod tests {
         st.push_periodic(&sample, nvml, 48.5);
         let line = format_periodic_line(1_700_000_000_000, &sample, nvml, 48.5);
         assert!(line.contains("\"kind\":\"sample\""));
-        assert!(line.contains("\"build\":\"Larp-Antigravity-0.7.1\""));
+        assert!(line.contains("\"build\":\"Larp-Antigravity-0.7.1-g2\""));
         assert!(line.contains("\"gpu_temp_c\":74"));
         assert!(line.contains("\"gpu_power_w\":95.2"));
         assert!(line.contains("\"io_mb_s\":48.5"));
@@ -980,6 +1018,10 @@ mod tests {
         assert!(summary.contains("\"bvh_blas_builds\":"));
         assert!(summary.contains("\"v06_wave1\": {"));
         assert!(summary.contains("\"v06_wave2\": {"));
+        assert!(summary.contains("\"copy_memo_range_saved\":"));
+        assert!(summary.contains("\"empty_views_staged\":"));
+        assert!(summary.contains("\"peak_singles_used\":"));
+        assert!(summary.contains("\"peak_staged_used\":"));
         assert!(summary.contains("\"v06_wave3\": {"));
         assert!(summary.contains("\"v07_wave1\": {"));
         assert!(summary.contains("\"placement_mode\":\"fast_soft\""));
@@ -987,7 +1029,56 @@ mod tests {
         assert!(summary.contains("\"hard_affinity_binds\":"));
         assert!(summary.contains("\"sendprep_splits\":"));
         assert!(summary.contains("\"sendprep_groups\":"));
+        assert!(summary.contains("\"sendprep_3plus_splits\":"));
         assert!(summary.contains("\"telemetry_ecoqos\":"));
         assert!(summary.contains("\"top_hotspot_pipelines\": [{\"name\":\"deadbeef1234\""));
+    }
+
+    #[test]
+    fn open_session_jsonl_rotates_non_empty_file_and_honors_append_flag() {
+        assert!(!parse_telemetry_append(None));
+        assert!(!parse_telemetry_append(Some("0")));
+        assert!(!parse_telemetry_append(Some("off")));
+        assert!(!parse_telemetry_append(Some("false")));
+        assert!(parse_telemetry_append(Some("1")));
+        assert!(parse_telemetry_append(Some("on")));
+        assert!(parse_telemetry_append(Some("TRUE")));
+        assert!(parse_telemetry_append(Some(" yes ")));
+
+        let unique = format!(
+            "larp_telemetry_rotate_test_{}_{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+
+        let jsonl = dir.join("telemetry.jsonl");
+        let prev = dir.join("telemetry.prev.jsonl");
+
+        // Seed non-empty session 1 content.
+        fs::write(&jsonl, "{\"session\":1}\n").expect("seed session 1");
+
+        // Default mode (append=false): rotates to telemetry.prev.jsonl and starts fresh empty file.
+        {
+            let mut f = open_session_jsonl(&dir, false).expect("open rotated file");
+            assert_eq!(fs::read_to_string(&prev).expect("read prev"), "{\"session\":1}\n");
+            assert_eq!(fs::metadata(&jsonl).expect("meta fresh").len(), 0);
+            f.write_all(b"{\"session\":2}\n").expect("write session 2");
+        }
+        assert_eq!(fs::read_to_string(&jsonl).expect("read session 2"), "{\"session\":2}\n");
+
+        // Append mode (append=true): keeps existing content and appends without rotating.
+        {
+            let mut f = open_session_jsonl(&dir, true).expect("open append file");
+            f.write_all(b"{\"session\":3}\n").expect("append session 3");
+        }
+        assert_eq!(
+            fs::read_to_string(&jsonl).expect("read appended"),
+            "{\"session\":2}\n{\"session\":3}\n"
+        );
+        assert_eq!(fs::read_to_string(&prev).expect("prev unchanged"), "{\"session\":1}\n");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

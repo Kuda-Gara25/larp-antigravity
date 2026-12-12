@@ -1066,9 +1066,14 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
         taken[first..first + n].fill(true);
-        self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
+        let free_after = self
+            .free
+            .fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed)
+            .saturating_sub(n as u32);
+        let used = u64::from(self.dynamic.saturating_sub(free_after));
+        PEAK_SINGLES_USED.fetch_max(used, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
-        drawstat::free_left(self.free.load(std::sync::atomic::Ordering::Relaxed));
+        drawstat::free_left(free_after);
         *next = ((first + n) % self.dynamic as usize) as u32;
         Some(self.dynamic_base + first as u32)
     }
@@ -2631,34 +2636,61 @@ pub(super) fn shifts_line(frames: f64) {
 /// without the raw flag, with strides the host has no structured buffers
 /// for. Since every buffer view of the heap is made for shaders that pick
 /// them by index, one such view ended the run.
-fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bool, width: u64) -> bool {
+fn buffer_view_element_bytes(format: DXGI_FORMAT, first: u64, stride: u32, raw: bool) -> Option<u64> {
     use crate::resource::family;
     let f = format.0 as u32;
-    let element = if raw {
+    if raw {
         // raw: R32 typeless, counted in dwords, starting on 16 bytes
         if format != DXGI_FORMAT_R32_TYPELESS || stride != 0 || !first.is_multiple_of(4) {
-            return false;
+            return None;
         }
-        4
+        Some(4)
     } else if stride > 0 {
         // structured: no format, a stride the host takes
         if format != DXGI_FORMAT_UNKNOWN || stride > 2048 || !stride.is_multiple_of(4) {
-            return false;
+            return None;
         }
-        u64::from(stride)
+        Some(u64::from(stride))
     } else {
         // typed: a format with a size that is not typeless
         let typeless = family(f) == f && family(f + 1) == f;
         match crate::resource::element(f) {
-            Some((bytes, 1)) if f != 0 && !typeless && bytes > 0 => bytes,
-            _ => return false,
+            Some((bytes, 1)) if f != 0 && !typeless && bytes > 0 => Some(bytes),
+            _ => None,
         }
+    }
+}
+
+fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bool, width: u64) -> bool {
+    let Some(element) = buffer_view_element_bytes(format, first, stride, raw) else {
+        return false;
     };
     count > 0
         && first
             .checked_add(u64::from(count))
             .and_then(|end| end.checked_mul(element))
             .is_some_and(|end| end <= width)
+}
+
+/// Whether an empty (`count == 0`) buffer view has a valid host element layout
+/// and begins within its backing buffer (`first * element <= width`), so it can
+/// be staged once as a GBV-legal null buffer descriptor instead of being
+/// refused on every draw. Views starting past buffer end stay un-staged.
+fn empty_buffer_view_stageable(
+    format: DXGI_FORMAT,
+    first: u64,
+    count: u32,
+    stride: u32,
+    raw: bool,
+    width: u64,
+) -> bool {
+    if count != 0 {
+        return false;
+    }
+    let Some(element) = buffer_view_element_bytes(format, first, stride, raw) else {
+        return false;
+    };
+    first.checked_mul(element).is_some_and(|off| off <= width)
 }
 
 /// How many of `count` elements of `element` bytes from `first` on lie in
@@ -2836,26 +2868,100 @@ pub(crate) fn copy_memo() -> bool {
     })
 }
 
-/// Slots in a thread's per-list shadow lookup memo ([`CopyMemo`]).
-/// Expanded in v0.6-rc2 (64 -> 256) to prevent hash-collision thrashing on
-/// 10,000+ draw urban scenes while fitting cleanly inside L1/L2 cache.
-const LIST_MEMO_SLOTS: usize = 256;
+fn parse_copy_memo_range(raw: Option<&str>) -> bool {
+    !raw.map(str::trim).is_some_and(|v| {
+        v.eq_ignore_ascii_case("0")
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")
+    })
+}
 
-/// Gelombang 2 (Solusi 2.1): lock-free hit/miss counters for `CopyMemo`.
+/// Whether `CopyMemo` uses selective range invalidation on small `stage::seq()`
+/// deltas (`LARP_COPY_MEMO_RANGE`, default on / `1`; `0`/`off`/`false` reverts
+/// to full clear on every `seq` increment).
+fn copy_memo_range_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_copy_memo_range(std::env::var("LARP_COPY_MEMO_RANGE").ok().as_deref());
+        if !on {
+            tracing::info!("descriptor: LARP_COPY_MEMO_RANGE=0, CopyMemo full-clear fallback active");
+        }
+        on
+    })
+}
+
+fn parse_stage_empty_views(raw: Option<&str>) -> bool {
+    !raw.map(str::trim).is_some_and(|v| {
+        v.eq_ignore_ascii_case("0")
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")
+    })
+}
+
+/// Whether valid `count == 0` buffer views inside buffer bounds are staged once
+/// as GBV-legal null buffer descriptors (`LARP_STAGE_EMPTY_VIEWS`, default on /
+/// `1`; `0`/`off`/`false` reverts to refusing them via `REFUSED_VIEWS`).
+fn stage_empty_views_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_stage_empty_views(std::env::var("LARP_STAGE_EMPTY_VIEWS").ok().as_deref());
+        if !on {
+            tracing::info!("descriptor: LARP_STAGE_EMPTY_VIEWS=0, empty count==0 buffer views refused as before");
+        }
+        on
+    })
+}
+
+/// Geometry of a thread's 4-way set-associative per-list shadow lookup memo
+/// (`128 sets × 4 ways = 512` slots, selective invalidation up to 32 stage changes).
+const COPY_MEMO_SETS: usize = 128;
+const COPY_MEMO_WAYS: usize = 4;
+const COPY_MEMO_MAX_DELTA: usize = 32;
+
+/// Gelombang 2 (Masalah 5A/5B): lock-free counters for `CopyMemo` & descriptor heap peaks.
 static COPY_MEMO_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static COPY_MEMO_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COPY_MEMO_RANGE_SAVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EMPTY_VIEWS_STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PEAK_SINGLES_USED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Telemetry snapshot for Gelombang 2 (`copy_memo_hits`, `copy_memo_misses`).
-pub(crate) fn wave2_copy_memo_stats() -> (u64, u64) {
+/// Telemetry snapshot for Gelombang 2 (`copy_memo_hits`, `copy_memo_misses`, `copy_memo_range_saved`).
+pub(crate) fn wave2_copy_memo_stats() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
     (
-        COPY_MEMO_HITS.load(std::sync::atomic::Ordering::Relaxed),
-        COPY_MEMO_MISSES.load(std::sync::atomic::Ordering::Relaxed),
+        COPY_MEMO_HITS.load(Relaxed),
+        COPY_MEMO_MISSES.load(Relaxed),
+        COPY_MEMO_RANGE_SAVED.load(Relaxed),
     )
 }
 
-/// Direct-mapped per-list shadow lookup cache invalidated whenever the active
-/// list, shadow stage sequence (`crate::descriptor::stage::seq`), or frame
-/// counter (`crate::frame::current`) advances.
+/// Telemetry snapshot for Gelombang 2 descriptor staging (`empty_views_staged`,
+/// `peak_singles_used`, `peak_staged_used`).
+pub(crate) fn wave2_descriptor_stats() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        EMPTY_VIEWS_STAGED.load(Relaxed),
+        PEAK_SINGLES_USED.load(Relaxed),
+        super::stage::peak_staged_used(),
+    )
+}
+
+struct MemoSet<T> {
+    ways: [Option<(u64, u64, std::sync::Weak<T>)>; COPY_MEMO_WAYS],
+    hand: u8,
+}
+
+impl<T> Default for MemoSet<T> {
+    fn default() -> Self {
+        Self { ways: [None, None, None, None], hand: 0 }
+    }
+}
+
+/// 4-way set-associative per-list shadow lookup cache invalidated on list/frame
+/// changes and selectively range-filtered (with automatic full-clear fallback on
+/// large deltas or ring rotation) when `crate::descriptor::stage::seq` advances.
 ///
 /// Stores `Weak<T>` rather than `Arc<T>` so thread-local slots never elevate
 /// `Arc::strong_count` above 1 or pin idle streaming windows across threads
@@ -2864,20 +2970,23 @@ struct CopyMemo<T> {
     list: usize,
     seq: u64,
     frame: u64,
-    slots: Vec<Option<(u64, u64, std::sync::Weak<T>)>>,
+    sets: Vec<MemoSet<T>>,
     filled: usize,
 }
 
 impl<T> Default for CopyMemo<T> {
     fn default() -> Self {
-        Self { list: 0, seq: 0, frame: 0, slots: Vec::new(), filled: 0 }
+        Self { list: 0, seq: 0, frame: 0, sets: Vec::new(), filled: 0 }
     }
 }
 
 impl<T> CopyMemo<T> {
     fn clear(&mut self) {
         if self.filled > 0 {
-            self.slots.iter_mut().for_each(|s| *s = None);
+            for set in &mut self.sets {
+                set.ways = [None, None, None, None];
+                set.hand = 0;
+            }
             self.filled = 0;
         }
         self.list = 0;
@@ -2889,11 +2998,12 @@ impl<T> CopyMemo<T> {
         }
     }
 
-    fn slot_index(address: u64, len: u64) -> usize {
+    fn set_index(address: u64, len: u64) -> usize {
         let h = (address ^ (address >> 17) ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        ((h >> 56) as usize) & (LIST_MEMO_SLOTS - 1)
+        ((h >> 57) as usize) & (COPY_MEMO_SETS - 1)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_or_insert_with(
         &mut self,
         list: usize,
@@ -2903,41 +3013,75 @@ impl<T> CopyMemo<T> {
         len: u64,
         mut read_seq: impl FnMut() -> u64,
         mut read_frame: impl FnMut() -> u64,
+        mut changes_in_fn: impl FnMut(u64, u64, &mut [(u64, u64)]) -> Option<usize>,
         on_hit: impl FnOnce(&T),
         lookup: impl FnOnce(u64, u64) -> Option<std::sync::Arc<T>>,
     ) -> Option<std::sync::Arc<T>> {
-        if self.list != list || self.seq != seq_before || self.frame != frame_before {
+        if self.list != list || self.frame != frame_before {
             self.clear();
             self.list = list;
             self.seq = seq_before;
             self.frame = frame_before;
-        }
-        if self.slots.is_empty() {
-            self.slots.resize_with(LIST_MEMO_SLOTS, || None);
-        }
-        let i = Self::slot_index(address, len);
-        if let Some((a, l, weak)) = &self.slots[i]
-            && *a == address
-            && *l == len
-        {
-            if let Some(arc) = weak.upgrade() {
-                // Re-validate stage sequence and frame after upgrading the weak
-                // handle: a concurrent stage::changed() between the initial
-                // sequence read and the hit can leave the old Arc alive via
-                // another list, so Weak::upgrade() alone cannot prove freshness.
-                if read_seq() == seq_before && read_frame() == frame_before {
-                    COPY_MEMO_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    on_hit(&arc);
-                    return Some(arc);
+        } else if self.seq != seq_before {
+            if self.filled == 0 {
+                self.seq = seq_before;
+            } else {
+                let mut ranges = [(0u64, 0u64); COPY_MEMO_MAX_DELTA];
+                if let Some(n) = changes_in_fn(self.seq, seq_before, &mut ranges) {
+                    let active = &ranges[..n];
+                    if !active.is_empty() {
+                        for set in &mut self.sets {
+                            for way in &mut set.ways {
+                                if let Some((a, l, _)) = way {
+                                    let a_end = a.saturating_add((*l).max(1));
+                                    if active.iter().any(|&(start, end)| *a < end && start < a_end) {
+                                        *way = None;
+                                        self.filled -= 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.seq = seq_before;
+                    COPY_MEMO_RANGE_SAVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.clear();
+                    self.list = list;
+                    self.seq = seq_before;
+                    self.frame = frame_before;
                 }
-                self.clear_for(list);
-                drop(arc);
-                return lookup(address, len);
             }
-            // The cached target was evicted: clear the dead weak entry and fall
-            // through to a fresh lookup.
-            self.slots[i] = None;
-            self.filled -= 1;
+        }
+        if self.sets.is_empty() {
+            self.sets.resize_with(COPY_MEMO_SETS, MemoSet::default);
+        }
+        let idx = Self::set_index(address, len);
+        for w in 0..COPY_MEMO_WAYS {
+            if let Some((a, l, weak)) = &self.sets[idx].ways[w]
+                && *a == address
+                && *l == len
+            {
+                if let Some(arc) = weak.upgrade() {
+                    // Re-validate stage sequence and frame after upgrading the weak
+                    // handle: a concurrent stage::changed() between the initial
+                    // sequence read and the hit can leave the old Arc alive via
+                    // another list, so Weak::upgrade() alone cannot prove freshness.
+                    if read_seq() == seq_before && read_frame() == frame_before {
+                        COPY_MEMO_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.sets[idx].hand = ((w + 1) & (COPY_MEMO_WAYS - 1)) as u8;
+                        on_hit(&arc);
+                        return Some(arc);
+                    }
+                    self.clear_for(list);
+                    drop(arc);
+                    return lookup(address, len);
+                }
+                // The cached target was evicted: clear the dead weak entry and fall
+                // through to a fresh lookup.
+                self.sets[idx].ways[w] = None;
+                self.filled -= 1;
+                break;
+            }
         }
         COPY_MEMO_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let found = lookup(address, len)?;
@@ -2945,10 +3089,21 @@ impl<T> CopyMemo<T> {
         // advanced while `lookup` ran; otherwise discard stale entries for this
         // list without caching a potentially superseded mapping.
         if read_seq() == seq_before && read_frame() == frame_before {
-            if self.slots[i].is_none() {
+            let set = &mut self.sets[idx];
+            if let Some(empty_w) = set.ways.iter().position(Option::is_none) {
+                set.ways[empty_w] = Some((address, len, std::sync::Arc::downgrade(&found)));
                 self.filled += 1;
+            } else if let Some(dead_w) = set
+                .ways
+                .iter()
+                .position(|slot| slot.as_ref().is_some_and(|(_, _, w)| w.strong_count() == 0))
+            {
+                set.ways[dead_w] = Some((address, len, std::sync::Arc::downgrade(&found)));
+            } else {
+                let victim = (set.hand as usize) & (COPY_MEMO_WAYS - 1);
+                set.hand = ((victim + 1) & (COPY_MEMO_WAYS - 1)) as u8;
+                set.ways[victim] = Some((address, len, std::sync::Arc::downgrade(&found)));
             }
-            self.slots[i] = Some((address, len, std::sync::Arc::downgrade(&found)));
         } else {
             self.clear_for(list);
         }
@@ -3033,6 +3188,13 @@ pub(crate) fn find_in_list(address: u64, len: u64) -> Option<std::sync::Arc<crat
             len,
             crate::descriptor::stage::seq,
             crate::frame::current,
+            |after, upto, out| {
+                if copy_memo_range_enabled() {
+                    super::stage::changes_in_buf(after, upto, out)
+                } else {
+                    None
+                }
+            },
             |shadow| shadow.used_again(),
             crate::shadow::find,
         )
@@ -3053,8 +3215,7 @@ fn buffer_srv(
         null_buffer(buffer_null::NO_COPY);
         return None;
     };
-    let (on_grid, shift) = buffer_srv_on(&shadow, address, len, desc, at)?;
-    Some((Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift))
+    buffer_srv_on(&shadow, address, len, desc, at)
 }
 
 /// Why a placed shader view of a buffer has no [`fed_bytes`].
@@ -3127,7 +3288,7 @@ fn buffer_srv_on(
     len: u64,
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-) -> Option<(Option<ID3D12Resource>, u32)> {
+) -> Option<(Kept, u32)> {
     use buffer_null as w;
     let offset = shadow.offset(address);
     #[cfg(feature = "diagnostics")]
@@ -3209,6 +3370,34 @@ fn buffer_srv_on(
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
+        if stage_empty_views_enabled()
+            && empty_buffer_view_stageable(desc.Format, first, count, stride, raw, width)
+        {
+            let host = host()?;
+            if raw || stride > 0 {
+                null_buffer_view(at);
+            } else {
+                let null_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: desc.Format,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            NumElements: 1,
+                            ..Default::default()
+                        },
+                    },
+                };
+                // SAFETY: a valid slot of our heap; D3D12 allows a null resource with a valid typed buffer desc.
+                unsafe {
+                    host.device
+                        .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null_desc), at)
+                };
+                crate::shows::wrote(at, None, "null");
+            }
+            EMPTY_VIEWS_STAGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Some((None, 0));
+        }
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
         left_null(why, false, address, len, element, first);
@@ -3245,7 +3434,7 @@ fn buffer_srv_on(
         window.map(|w| w.2),
         offset,
     );
-    Some((on_grid, shift))
+    Some((Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift))
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
@@ -3280,6 +3469,7 @@ fn buffer_uav(
     #[cfg(feature = "diagnostics")]
     let title = unsafe { desc.Anonymous.Buffer };
     let format = desc.Format;
+    let orig_format_u32 = format.0 as u32;
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
     let title_raw = format == DXGI_FORMAT_R32_TYPELESS && buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
@@ -3299,6 +3489,7 @@ fn buffer_uav(
         () => 0,
     };
     let window = raw_window(offset, buffer.FirstElement, buffer.NumElements, untyped);
+    let orig_untyped = title_raw || buffer.StructureByteStride > 0 || window.is_some();
     let shift = window.map_or(0, |w| w.2);
     if let Some((first, count, _)) = window {
         buffer.FirstElement = first;
@@ -3326,6 +3517,42 @@ fn buffer_uav(
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
     }
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
+        if stage_empty_views_enabled()
+            && empty_buffer_view_stageable(desc.Format, first, count, stride, raw, width)
+        {
+            let host = host()?;
+            let null_desc = if orig_untyped {
+                D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            NumElements: 1,
+                            Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                            ..Default::default()
+                        },
+                    },
+                }
+            } else {
+                D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: null_uav_format((orig_format_u32 != 0).then_some(orig_format_u32)),
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    ..Default::default()
+                }
+            };
+            // SAFETY: a valid slot of our heap; D3D12 accepts a null resource with a GBV-legal buffer UAV desc.
+            unsafe {
+                host.device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None::<&ID3D12Resource>,
+                    Some(&null_desc),
+                    at,
+                )
+            };
+            crate::shows::wrote(at, None, "null");
+            EMPTY_VIEWS_STAGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Some((None, 0));
+        }
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
         left_null(why, true, address, len, element, first);
@@ -5056,7 +5283,7 @@ mod tests {
         // First lookup caches Weak<u64>; once the caller drops its Arc, strong_count stays 1.
         {
             let v1 = memo
-                .get_or_insert_with(0x1000, 1, 10, 0xA000, 64, || 1, || 10, |_| hits += 1, |_, _| {
+                .get_or_insert_with(0x1000, 1, 10, 0xA000, 64, || 1, || 10, |_, _, _| None, |_| hits += 1, |_, _| {
                     misses += 1;
                     Some(owner.clone())
                 })
@@ -5070,7 +5297,7 @@ mod tests {
         // Hit upgrades Weak<u64>, runs on_hit, and again leaves strong_count == 1 after drop.
         {
             let v2 = memo
-                .get_or_insert_with(0x1000, 1, 10, 0xA000, 64, || 1, || 10, |_| hits += 1, |_, _| {
+                .get_or_insert_with(0x1000, 1, 10, 0xA000, 64, || 1, || 10, |_, _, _| None, |_| hits += 1, |_, _| {
                     misses += 1;
                     Some(Arc::new(999))
                 })
@@ -5088,7 +5315,7 @@ mod tests {
         let replacement = Arc::new(99u64);
         {
             let v3 = memo
-                .get_or_insert_with(0x1000, 1, 10, 0xA000, 64, || 1, || 10, |_| hits += 1, |_, _| {
+                .get_or_insert_with(0x1000, 1, 10, 0xA000, 64, || 1, || 10, |_, _, _| None, |_| hits += 1, |_, _| {
                     misses += 1;
                     Some(replacement.clone())
                 })
@@ -5102,7 +5329,7 @@ mod tests {
 
         // If replacement is evicted and lookup returns None, the dead slot stays cleared.
         drop(replacement);
-        let gone = memo.get_or_insert_with(0x1000, 1, 10, 0xA000, 64, || 1, || 10, |_| hits += 1, |_, _| {
+        let gone = memo.get_or_insert_with(0x1000, 1, 10, 0xA000, 64, || 1, || 10, |_, _, _| None, |_| hits += 1, |_, _| {
             misses += 1;
             None
         });
@@ -5123,35 +5350,35 @@ mod tests {
         let mut misses = 0u32;
         let mut hits = 0u32;
 
-        let v1 = memo.get_or_insert_with(0x1000, 1, 10, 0xA000, 64, || 1, || 10, |_| hits += 1, |_, _| {
+        let v1 = memo.get_or_insert_with(0x1000, 1, 10, 0xA000, 64, || 1, || 10, |_, _, _| None, |_| hits += 1, |_, _| {
             misses += 1;
             Some(a.clone())
         });
         assert_eq!(v1.as_deref(), Some(&10));
 
         // None is never cached.
-        let none = memo.get_or_insert_with(0x1000, 1, 10, 0xB000, 64, || 1, || 10, |_| hits += 1, |_, _| {
+        let none = memo.get_or_insert_with(0x1000, 1, 10, 0xB000, 64, || 1, || 10, |_, _, _| None, |_| hits += 1, |_, _| {
             misses += 1;
             None
         });
         assert!(none.is_none());
 
-        // Stage seq change invalidates cache.
-        let v2 = memo.get_or_insert_with(0x1000, 2, 10, 0xA000, 64, || 2, || 10, |_| hits += 1, |_, _| {
+        // Stage seq change invalidates cache when range query returns None.
+        let v2 = memo.get_or_insert_with(0x1000, 2, 10, 0xA000, 64, || 2, || 10, |_, _, _| None, |_| hits += 1, |_, _| {
             misses += 1;
             Some(b.clone())
         });
         assert_eq!(v2.as_deref(), Some(&20));
 
         // Frame change invalidates cache.
-        let v3 = memo.get_or_insert_with(0x1000, 2, 11, 0xA000, 64, || 2, || 11, |_| hits += 1, |_, _| {
+        let v3 = memo.get_or_insert_with(0x1000, 2, 11, 0xA000, 64, || 2, || 11, |_, _, _| None, |_| hits += 1, |_, _| {
             misses += 1;
             Some(c.clone())
         });
         assert_eq!(v3.as_deref(), Some(&30));
 
         // Switching list invalidates cache.
-        let v4 = memo.get_or_insert_with(0x2000, 2, 11, 0xA000, 64, || 2, || 11, |_| hits += 1, |_, _| {
+        let v4 = memo.get_or_insert_with(0x2000, 2, 11, 0xA000, 64, || 2, || 11, |_, _, _| None, |_| hits += 1, |_, _| {
             misses += 1;
             Some(d.clone())
         });
@@ -5221,6 +5448,7 @@ mod tests {
                     64,
                     || seq.load(Ordering::SeqCst),
                     || 10,
+                    |_, _, _| None,
                     |_| hits += 1,
                     |_, _| {
                         misses += 1;
@@ -5270,6 +5498,7 @@ mod tests {
                     64,
                     || seq.load(Ordering::SeqCst),
                     || 10,
+                    |_, _, _| None,
                     |_| hits += 1,
                     |_, _| {
                         misses += 1;
@@ -5299,6 +5528,7 @@ mod tests {
                 64,
                 || seq.load(Ordering::SeqCst),
                 || 10,
+                |_, _, _| None,
                 |_| hits += 1,
                 |_, _| {
                     misses += 1;
@@ -5316,6 +5546,7 @@ mod tests {
                 64,
                 || seq.load(Ordering::SeqCst),
                 || 10,
+                |_, _, _| None,
                 |_| hits += 1,
                 |_, _| {
                     misses += 1;
@@ -5374,6 +5605,7 @@ mod tests {
                     64,
                     || seq.load(Ordering::SeqCst),
                     || 10,
+                    |_, _, _| None,
                     |_| hits += 1,
                     |_, _| {
                         misses += 1;
@@ -5405,6 +5637,7 @@ mod tests {
                 64,
                 || seq.load(Ordering::SeqCst),
                 || 10,
+                |_, _, _| None,
                 |_| hits += 1,
                 |_, _| {
                     misses += 1;
@@ -5414,6 +5647,249 @@ mod tests {
             .expect("fresh lookup at seq 2");
         assert!(Arc::ptr_eq(&next, &new_arc));
         assert_eq!((misses, hits, memo.filled), (2, 0, 1));
+    }
+
+    #[test]
+    fn copy_memo_4way_absorbs_hash_collisions_and_selectively_invalidates_overlapping_ranges() {
+        use std::sync::Arc;
+
+        assert!(parse_copy_memo_range(None));
+        assert!(parse_copy_memo_range(Some("1")));
+        assert!(!parse_copy_memo_range(Some("0")));
+        assert!(!parse_copy_memo_range(Some("off")));
+        assert!(!parse_copy_memo_range(Some("FALSE")));
+
+        // Find 4 distinct buffer ranges (non-overlapping, 0x1000 apart) colliding into the same set.
+        let target_set = CopyMemo::<u64>::set_index(0x10_0000, 0x100);
+        let mut keys = Vec::new();
+        let mut addr = 0x10_0000u64;
+        while keys.len() < 4 {
+            if CopyMemo::<u64>::set_index(addr, 0x100) == target_set {
+                keys.push((addr, 0x100u64));
+            }
+            addr += 0x1000;
+        }
+        let owners: Vec<Arc<u64>> = (0..4u64).map(|i| Arc::new(100 + i)).collect();
+
+        let mut memo: CopyMemo<u64> = CopyMemo::default();
+        let mut hits = 0u32;
+        let mut misses = 0u32;
+
+        // Populate all 4 colliding keys in the same set at seq=1, frame=10.
+        for (i, &(a, l)) in keys.iter().enumerate() {
+            let v = memo
+                .get_or_insert_with(0x1000, 1, 10, a, l, || 1, || 10, |_, _, _| Some(0), |_| hits += 1, |_, _| {
+                    misses += 1;
+                    Some(owners[i].clone())
+                })
+                .expect("populate 4-way slot");
+            assert!(Arc::ptr_eq(&v, &owners[i]));
+        }
+        assert_eq!((misses, hits, memo.filled), (4, 0, 4));
+
+        // All 4 colliding entries hit without evicting one another.
+        for (i, &(a, l)) in keys.iter().enumerate() {
+            let v = memo
+                .get_or_insert_with(0x1000, 1, 10, a, l, || 1, || 10, |_, _, _| Some(0), |_| hits += 1, |_, _| {
+                    misses += 1;
+                    None
+                })
+                .expect("4-way hit");
+            assert!(Arc::ptr_eq(&v, &owners[i]));
+        }
+        assert_eq!((misses, hits, memo.filled), (4, 4, 4));
+
+        // Non-overlapping stage change (seq 1 -> 2) preserves all 4 entries and increments range_saved.
+        let saved_before = wave2_copy_memo_stats().2;
+        for (i, &(a, l)) in keys.iter().enumerate() {
+            let v = memo
+                .get_or_insert_with(
+                    0x1000,
+                    2,
+                    10,
+                    a,
+                    l,
+                    || 2,
+                    || 10,
+                    |after, upto, out| {
+                        assert_eq!((after, upto), (1, 2));
+                        out[0] = (0x9000_0000, 0x9000_1000);
+                        Some(1)
+                    },
+                    |_| hits += 1,
+                    |_, _| {
+                        misses += 1;
+                        None
+                    },
+                )
+                .expect("preserved after non-overlapping range change");
+            assert!(Arc::ptr_eq(&v, &owners[i]));
+        }
+        assert_eq!((misses, hits, memo.filled), (4, 8, 4));
+        assert!(wave2_copy_memo_stats().2 > saved_before, "range_saved counter must advance");
+
+        // Overlapping change touching ONLY keys[1] invalidates keys[1] while preserving keys[0], [2], [3].
+        let updated_1 = Arc::new(999u64);
+        let overlap_start = keys[1].0 + 0x40;
+        let overlap_end = keys[1].0 + 0x80;
+        let v0 = memo
+            .get_or_insert_with(
+                0x1000,
+                3,
+                10,
+                keys[0].0,
+                keys[0].1,
+                || 3,
+                || 10,
+                |after, upto, out| {
+                    assert_eq!((after, upto), (2, 3));
+                    out[0] = (overlap_start, overlap_end);
+                    Some(1)
+                },
+                |_| hits += 1,
+                |_, _| {
+                    misses += 1;
+                    None
+                },
+            )
+            .expect("keys[0] must survive");
+        assert!(Arc::ptr_eq(&v0, &owners[0]));
+        assert_eq!(memo.filled, 3, "only keys[1] should have been evicted");
+
+        // keys[2] and keys[3] still hit; keys[1] misses and reloads updated_1.
+        for idx in [2usize, 3] {
+            let v = memo
+                .get_or_insert_with(
+                    0x1000,
+                    3,
+                    10,
+                    keys[idx].0,
+                    keys[idx].1,
+                    || 3,
+                    || 10,
+                    |_, _, _| unreachable!("seq already at 3"),
+                    |_| hits += 1,
+                    |_, _| {
+                        misses += 1;
+                        None
+                    },
+                )
+                .expect("unrelated key survives");
+            assert!(Arc::ptr_eq(&v, &owners[idx]));
+        }
+        let v1_new = memo
+            .get_or_insert_with(
+                0x1000,
+                3,
+                10,
+                keys[1].0,
+                keys[1].1,
+                || 3,
+                || 10,
+                |_, _, _| unreachable!("seq already at 3"),
+                |_| hits += 1,
+                |_, _| {
+                    misses += 1;
+                    Some(updated_1.clone())
+                },
+            )
+            .expect("evicted key reloads");
+        assert!(Arc::ptr_eq(&v1_new, &updated_1));
+        assert_eq!((misses, hits, memo.filled), (5, 11, 4));
+
+        // Large seq delta (> 32 -> changes_in_fn returns None) triggers full clear.
+        let v0_reloaded = memo
+            .get_or_insert_with(
+                0x1000,
+                40,
+                10,
+                keys[0].0,
+                keys[0].1,
+                || 40,
+                || 10,
+                |after, upto, _| {
+                    assert_eq!((after, upto), (3, 40));
+                    None
+                },
+                |_| hits += 1,
+                |_, _| {
+                    misses += 1;
+                    Some(owners[0].clone())
+                },
+            )
+            .expect("reload after overflow full clear");
+        assert!(Arc::ptr_eq(&v0_reloaded, &owners[0]));
+        assert_eq!(memo.filled, 1, "overflow fallback must clear all other entries");
+
+        // Post-Weak::upgrade() seq mismatch still rejects stale hit (Invariant #1).
+        let fresh_after_race = Arc::new(777u64);
+        let got_race = memo
+            .get_or_insert_with(
+                0x1000,
+                40,
+                10,
+                keys[0].0,
+                keys[0].1,
+                || 41, // changed concurrently after seq_before=40 was sampled
+                || 10,
+                |_, _, _| Some(0),
+                |_| hits += 1,
+                |_, _| {
+                    misses += 1;
+                    Some(fresh_after_race.clone())
+                },
+            )
+            .expect("stale hit rejected");
+        assert!(Arc::ptr_eq(&got_race, &fresh_after_race));
+        assert_eq!(memo.filled, 0);
+
+        // Frame change and list change also perform full clear.
+        let _ = memo.get_or_insert_with(0x1000, 41, 10, keys[0].0, keys[0].1, || 41, || 10, |_, _, _| Some(0), |_| {}, |_, _| Some(owners[0].clone()));
+        assert_eq!(memo.filled, 1);
+        let _ = memo.get_or_insert_with(0x1000, 41, 11, keys[1].0, keys[1].1, || 41, || 11, |_, _, _| Some(0), |_| {}, |_, _| Some(owners[1].clone()));
+        assert_eq!(memo.filled, 1);
+        let _ = memo.get_or_insert_with(0x2000, 41, 11, keys[2].0, keys[2].1, || 41, || 11, |_, _, _| Some(0), |_| {}, |_, _| Some(owners[2].clone()));
+        assert_eq!(memo.filled, 1);
+    }
+
+    #[test]
+    fn empty_buffer_view_stageable_accepts_zero_count_inside_buffer_and_rejects_bad_shape_or_oob() {
+        assert!(parse_stage_empty_views(None));
+        assert!(parse_stage_empty_views(Some("1")));
+        assert!(!parse_stage_empty_views(Some("0")));
+        assert!(!parse_stage_empty_views(Some("off")));
+        assert!(!parse_stage_empty_views(Some("false")));
+
+        // Real game.log L1067 case: raw R32_TYPELESS, first=10_789_696 (43.16 MiB), count=0, width=182_452_224.
+        assert!(empty_buffer_view_stageable(
+            DXGI_FORMAT_R32_TYPELESS,
+            10_789_696,
+            0,
+            0,
+            true,
+            182_452_224,
+        ));
+        // Exact boundary first * 4 == width is still <= width (empty tail view).
+        assert!(empty_buffer_view_stageable(DXGI_FORMAT_R32_TYPELESS, 16, 0, 0, true, 64));
+        // Out-of-bounds past buffer end must NOT be staged.
+        assert!(!empty_buffer_view_stageable(
+            DXGI_FORMAT_R32_TYPELESS,
+            50_000_000,
+            0,
+            0,
+            true,
+            182_452_224,
+        ));
+        // Unaligned raw first element (not multiple of 4 dwords / 16 bytes) rejected.
+        assert!(!empty_buffer_view_stageable(DXGI_FORMAT_R32_TYPELESS, 3, 0, 0, true, 1024));
+        // Invalid structured stride (> 2048) rejected; valid structured stride inside buffer accepted.
+        assert!(!empty_buffer_view_stageable(DXGI_FORMAT_UNKNOWN, 0, 0, 3000, false, 65536));
+        assert!(empty_buffer_view_stageable(DXGI_FORMAT_UNKNOWN, 4, 0, 64, false, 1024));
+        // Typed non-typeless empty view inside buffer accepted; typeless non-raw rejected.
+        assert!(empty_buffer_view_stageable(DXGI_FORMAT_R32G32B32A32_FLOAT, 4, 0, 0, false, 1024));
+        assert!(!empty_buffer_view_stageable(DXGI_FORMAT_R32_TYPELESS, 4, 0, 0, false, 1024));
+        // Non-zero count is never handled by the empty-view path.
+        assert!(!empty_buffer_view_stageable(DXGI_FORMAT_R32_TYPELESS, 0, 1, 0, true, 1024));
     }
 
     /// A slot given back and taken again at once keeps what its new taker
