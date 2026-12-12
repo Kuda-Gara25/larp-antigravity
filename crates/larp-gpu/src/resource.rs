@@ -450,16 +450,6 @@ static DEPTH_TWIN_MATERIALIZED_BYTES: std::sync::atomic::AtomicU64 = std::sync::
 static DEPTH_TWIN_LIVE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DEPTH_TWIN_NEVER_WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Records an actual GPU UAV dispatch/barrier against `this`'s depth twin if one is materialized.
-pub(crate) fn note_twin_uav_dispatch(this: This) {
-    if this.is_null() {
-        return;
-    }
-    if let Some(twin) = host_side(this, false).and_then(|made| made.twin) {
-        twin.note_uav_dispatch();
-    }
-}
-
 /// Returns `(eligible_count, materialized_count, deferred_saved_bytes)` for `telemetry::summary_json()`.
 pub(crate) fn depth_twin_savings_stats() -> (u64, u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -501,6 +491,22 @@ pub(crate) fn twin_resource<'a>(
     // SAFETY: as in `host_resource`: the twin lives as long as the host
     // copy, which a depth texture keeps until the title releases it.
     twin.map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
+}
+
+/// Single-lock twin lookup for command-list UAV barriers (`HostList`), resolving `colour`
+/// and marking an actual GPU UAV dispatch without re-acquiring `TEXTURES` and `made`.
+pub(crate) fn twin_resource_for_barrier<'a>(
+    this: This,
+) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    if this.is_null() {
+        return None;
+    }
+    let twin = host_side(this, true)?.twin?;
+    #[cfg(feature = "diagnostics")]
+    twin.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
+    twin.note_uav_dispatch();
+    // SAFETY: as in `twin_resource`.
+    Some(unsafe { &*std::ptr::from_ref(&twin.colour.texture) })
 }
 
 /// The texture of the twin of the depth plane of `this`, a depth texture

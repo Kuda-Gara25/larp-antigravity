@@ -1723,6 +1723,14 @@ impl Store {
         }
     }
 
+    fn apply_pressure_limit(&mut self, next_limit: u64) {
+        if self.looked.is_some() {
+            self.limit = self.limit.min(next_limit);
+        } else {
+            self.limit = next_limit;
+        }
+    }
+
     fn trim_to_limit(&mut self, frame: u64) {
         while (self.limit == 0 && !self.kept.is_empty()) || self.kept_bytes > self.limit {
             if self.drop_oldest(frame).is_none() {
@@ -1806,6 +1814,23 @@ mod kept_cap_tests {
     }
 
     #[test]
+    fn pressure_limit_does_not_collapse_to_zero_before_first_look() {
+        let mut store = super::Store::default();
+        let tier1 = kept_limit_for_tier(6187u64 << 20, 1, None);
+        assert!(tier1 > 0);
+        store.apply_pressure_limit(tier1);
+        assert_eq!(store.limit, tier1);
+
+        // Once initialized (`looked.is_some()`), monotonic narrowing tightens strictly.
+        store.looked = Some(10);
+        let tier2 = kept_limit_for_tier(6187u64 << 20, 2, None);
+        store.apply_pressure_limit(tier2);
+        assert_eq!(store.limit, tier2);
+        store.apply_pressure_limit(tier1);
+        assert_eq!(store.limit, tier2);
+    }
+
+    #[test]
     fn the_cap_is_megabytes_and_unset_or_unreadable_is_no_cap() {
         assert_eq!(parse_kept_cap(None), None);
         assert_eq!(parse_kept_cap(Some("")), None);
@@ -1840,7 +1865,7 @@ pub(crate) fn trim_on_pressure(target: u64, tier: u64) {
         return;
     };
     let next_limit = kept_limit_for_tier(target, tier, kept_cap());
-    m.store.limit = m.store.limit.min(next_limit);
+    m.store.apply_pressure_limit(next_limit);
     m.store.trim_to_limit(crate::frame::current());
 }
 

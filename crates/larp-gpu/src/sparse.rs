@@ -88,7 +88,8 @@ const IDLE_EMERGENCY_US: u64 = 1_000_000;
 /// If a chunk is unmapped and re-requested within this window, escalate its protection level
 /// (ISCA 2019 / S3-FIFO anti-thrashing exponential backoff).
 const REMAP_COOLDOWN_US: u64 = 8_000_000;
-/// Per-submission batch caps for idle scans and unmaps so `UpdateTileMappings` stays O(1).
+/// Per-submission batch caps for idle scans (per thrash level) and total idle unmaps.
+const THRASH_LEVELS: usize = 4;
 const MAX_IDLE_SCANS: usize = 256;
 const MAX_IDLE_UNMAPS_PER_SEND: usize = 64;
 const MAX_IDLE_UNMAPS_EMERGENCY: usize = 128;
@@ -216,21 +217,27 @@ struct Entry {
 }
 
 /// The buffers alive and the work for the next [`send`]: chunks taken (to be mapped), chunks
-/// whose last user went (by that time, oldest first; one used again since is passed over), and
+/// whose last user went (partitioned into per-`thrash_level` queues `0..=3`, oldest first, so
+/// backoff-protected chunks never head-of-line block colder `thrash_level == 0` chunks), and
 /// buffers ended with chunks mapped.
 struct Registry {
     buffers: BTreeMap<u64, Entry>,
     next: u64,
     to_map: BTreeSet<(u64, u32)>,
-    idle: VecDeque<(u64, u64, u32)>,
+    idle_queues: [VecDeque<(u64, u64, u32)>; THRASH_LEVELS],
     dead: Vec<u64>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Registry {}
 
-static SPARSE: Mutex<Registry> =
-    Mutex::new(Registry { buffers: BTreeMap::new(), next: 0, to_map: BTreeSet::new(), idle: VecDeque::new(), dead: Vec::new() });
+static SPARSE: Mutex<Registry> = Mutex::new(Registry {
+    buffers: BTreeMap::new(),
+    next: 0,
+    to_map: BTreeSet::new(),
+    idle_queues: [const { VecDeque::new() }; THRASH_LEVELS],
+    dead: Vec::new(),
+});
 
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
     SPARSE.lock().unwrap_or_else(|e| e.into_inner())
@@ -528,7 +535,7 @@ impl Drop for Span {
 /// left with none gives its piece back if it is not mapped (nothing on a queue maps it), else
 /// stands idle from now.
 fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
-    let Registry { buffers, to_map, idle, .. } = r;
+    let Registry { buffers, to_map, idle_queues, .. } = r;
     let Some(entry) = buffers.get_mut(&id) else { return };
     let now = crate::host::now_us();
     for c in first..=last {
@@ -539,12 +546,49 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
         }
         if k.mapped {
             k.idle_at = Some(now);
-            idle.push_back((now, id, c));
+            let lvl = usize::from(k.thrash_level.min(3));
+            idle_queues[lvl].push_back((now, id, c));
             PENDING.store(true, Ordering::Release);
         } else {
             entry.chunks.remove(&c);
             to_map.remove(&(id, c));
             HELD[entry.class as usize].fetch_sub(entry.chunk, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Drains idle chunk queues in ascending `thrash_level` order (`0..=3`). Because each queue
+/// holds entries with a uniform timeout at a given `tier`, chronological `at` order holds within
+/// each queue without pushing deferred protected chunks back to block `thrash_level == 0`.
+fn drain_idle_level_queues<F>(
+    idle_queues: &mut [VecDeque<(u64, u64, u32)>; THRASH_LEVELS],
+    now: u64,
+    tier: u64,
+    adaptive: bool,
+    max_idle_unmaps: usize,
+    mut try_evict: F,
+) where
+    F: FnMut(u64, u64, u32, usize, u64) -> bool,
+{
+    let mut idle_unmaps = 0usize;
+    for (lvl, queue) in idle_queues.iter_mut().enumerate() {
+        let timeout = chunk_idle_timeout_us(tier, adaptive, lvl as u8);
+        let mut scans = 0usize;
+        while idle_unmaps < max_idle_unmaps && scans < MAX_IDLE_SCANS {
+            let Some(&(at, id, c)) = queue.front() else {
+                break;
+            };
+            if at.saturating_add(timeout) > now {
+                break;
+            }
+            scans += 1;
+            queue.pop_front();
+            if try_evict(at, id, c, lvl, timeout) {
+                idle_unmaps += 1;
+            }
+        }
+        if idle_unmaps >= max_idle_unmaps {
+            break;
         }
     }
 }
@@ -574,7 +618,7 @@ pub(crate) fn send(host: &crate::host::Host) {
     let mut ended: Vec<ID3D12Resource> = Vec::new();
     {
         let mut r = registry();
-        let Registry { buffers, to_map, idle, dead, .. } = &mut *r;
+        let Registry { buffers, to_map, idle_queues, dead, .. } = &mut *r;
         for (id, c) in std::mem::take(to_map) {
             let Some(e) = buffers.get_mut(&id) else { continue };
             let Some(k) = e.chunks.get_mut(&c) else { continue };
@@ -595,31 +639,18 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         let adaptive = crate::perf_flags::opt_adaptive_evict();
         let tier = crate::cardmem::governor_tier();
-        let min_timeout = adaptive_idle_us(tier, adaptive);
         let max_idle_unmaps = max_idle_unmaps_for_tier(tier, adaptive);
-        let mut idle_unmaps = 0usize;
-        let mut scans = 0usize;
-        let mut deferred: Vec<(u64, u64, u32)> = Vec::new();
-        while let Some(&(at, id, c)) = idle.front() {
-            if at.saturating_add(min_timeout) > now
-                || idle_unmaps >= max_idle_unmaps
-                || scans >= MAX_IDLE_SCANS
+        drain_idle_level_queues(idle_queues, now, tier, adaptive, max_idle_unmaps, |at, id, c, lvl, effective_timeout| {
+            let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { return false };
+            let Some(k_ref) = e.chunks.get(&c) else { return false };
+            if !(k_ref.mapped
+                && k_ref.users == 0
+                && k_ref.idle_at == Some(at)
+                && usize::from(k_ref.thrash_level.min(3)) == lvl)
             {
-                break;
+                return false;
             }
-            scans += 1;
-            idle.pop_front();
-            let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
-            let Some(k_ref) = e.chunks.get(&c) else { continue };
-            if !(k_ref.mapped && k_ref.users == 0 && k_ref.idle_at == Some(at)) {
-                continue;
-            }
-            let effective_timeout = chunk_idle_timeout_us(tier, adaptive, k_ref.thrash_level);
-            if at.saturating_add(effective_timeout) > now {
-                deferred.push((at, id, c));
-                continue;
-            }
-            let Some(k) = e.chunks.remove(&c) else { continue };
+            let Some(k) = e.chunks.remove(&c) else { return false };
             if adaptive {
                 if e.recent_unmaps.len() >= 256 {
                     e.recent_unmaps
@@ -637,12 +668,8 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[class].fetch_sub(1, Ordering::Relaxed);
             UNMAPS[class].fetch_add(1, Ordering::Relaxed);
             HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
-            idle_unmaps += 1;
-        }
-        // Re-insert thrash-protected chunks at the front in original chronological order.
-        for item in deferred.into_iter().rev() {
-            idle.push_front(item);
-        }
+            true
+        });
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
@@ -657,7 +684,10 @@ pub(crate) fn send(host: &crate::host::Host) {
             BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
             ended.push(e.resource);
         }
-        PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
+        PENDING.store(
+            !to_map.is_empty() || idle_queues.iter().any(|q| !q.is_empty()) || !dead.is_empty(),
+            Ordering::Release,
+        );
     }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
@@ -749,9 +779,11 @@ pub(crate) fn counts(class: Class) -> Counts {
 
 #[cfg(test)]
 mod span_tests {
+    use std::collections::VecDeque;
     use super::{
-        IDLE_EMERGENCY_US, IDLE_PRESSURE_US, IDLE_US, IDLE_WARM_US, MAX_IDLE_UNMAPS_EMERGENCY,
-        MAX_IDLE_UNMAPS_PER_SEND, adaptive_idle_us, chunk_idle_timeout_us, max_idle_unmaps_for_tier,
+        IDLE_EMERGENCY_US, IDLE_PRESSURE_US, IDLE_US, IDLE_WARM_US, MAX_IDLE_SCANS,
+        MAX_IDLE_UNMAPS_EMERGENCY, MAX_IDLE_UNMAPS_PER_SEND, THRASH_LEVELS, adaptive_idle_us,
+        chunk_idle_timeout_us, drain_idle_level_queues, max_idle_unmaps_for_tier,
         round_up_to_chunk, span_chunks,
     };
 
@@ -803,5 +835,27 @@ mod span_tests {
         assert_eq!(max_idle_unmaps_for_tier(1, true), MAX_IDLE_UNMAPS_PER_SEND);
         assert_eq!(max_idle_unmaps_for_tier(2, true), MAX_IDLE_UNMAPS_PER_SEND);
         assert_eq!(max_idle_unmaps_for_tier(3, true), MAX_IDLE_UNMAPS_EMERGENCY);
+    }
+
+    #[test]
+    fn protected_chunks_never_head_of_line_starve_cold_idle_queue() {
+        let mut queues: [VecDeque<(u64, u64, u32)>; THRASH_LEVELS] = Default::default();
+        let now = 10_000_000u64;
+        // Flood thrash_level 3 queue with >= 256 chunks idle for 2.0s (not yet due at Tier 2 8.0s).
+        for c in 0..(MAX_IDLE_SCANS as u32 + 44) {
+            queues[3].push_back((now - 2_000_000, 1, c));
+        }
+        // Add two due thrash_level 0 chunks idle for 1.6s (due at Tier 2 1.5s).
+        queues[0].push_back((now - 1_600_000, 2, 10));
+        queues[0].push_back((now - 1_550_000, 2, 11));
+
+        let mut evicted = Vec::new();
+        drain_idle_level_queues(&mut queues, now, 2, true, MAX_IDLE_UNMAPS_PER_SEND, |_, id, c, lvl, _| {
+            evicted.push((lvl, id, c));
+            true
+        });
+        assert_eq!(evicted, vec![(0, 2, 10), (0, 2, 11)]);
+        assert!(queues[0].is_empty());
+        assert_eq!(queues[3].len(), MAX_IDLE_SCANS + 44);
     }
 }

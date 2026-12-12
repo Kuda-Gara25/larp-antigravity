@@ -380,11 +380,6 @@ pub(crate) fn gpu_upload_vram_ok(tier: u64, f: Figures, bytes: u64) -> bool {
     tier <= 1 && f.used.saturating_add(bytes) <= f.target()
 }
 
-pub(crate) fn gpu_upload_room(bytes: u64) -> bool {
-    let Some(f) = figures() else { return false };
-    gpu_upload_vram_ok(governor_tier(), f, bytes)
-}
-
 fn apply_governor_band(raw_band: u32, user_drop: u32, tier: u64) -> u32 {
     let raw = raw_band.min(3);
     match (tier, raw) {

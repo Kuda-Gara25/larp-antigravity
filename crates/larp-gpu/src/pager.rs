@@ -276,8 +276,9 @@ fn reset_budget_refusals() {
 }
 
 /// Scales the title's ten category budgets down when `target_pool < own_pool`, keeping small
-/// categories (`0 < c <= small_floor_bytes`) intact whenever they fit so low-footprint pools
-/// avoid starvation while large pools absorb the reduction.
+/// categories (`0 < c <= small_floor_bytes`) 100% intact while scaling larger categories
+/// proportionally (`target_pool / own_pool`) with a safe floor of `small_floor_bytes` (capped
+/// at each category's original value) and trimming excess only if the sum exceeds `target_pool`.
 fn scale_category_budgets(
     own_pool: u64,
     target_pool: u64,
@@ -295,33 +296,42 @@ fn scale_category_budgets(
     if small_floor_bytes == 0 {
         return proportional(&cats, target_pool, own_pool);
     }
+    let floor_aligned = small_floor_bytes & !0xFFFF;
     let mut out = [0u64; CATEGORIES];
-    let mut protected_sum = 0u64;
-    let mut remaining_own = 0u64;
+    let mut small_sum = 0u64;
     for (i, &c) in cats.iter().enumerate() {
-        if c > 0 && c <= small_floor_bytes {
-            let kept = c & !0xFFFF;
-            out[i] = kept;
-            protected_sum = protected_sum.saturating_add(kept);
-        } else if c > small_floor_bytes {
-            remaining_own = remaining_own.saturating_add(c);
+        if c == 0 {
+            continue;
+        }
+        if c <= small_floor_bytes {
+            out[i] = c;
+            small_sum = small_sum.saturating_add(c);
+        } else {
+            let scaled = ((u128::from(c) * u128::from(target_pool) / u128::from(own_pool)) as u64)
+                & !0xFFFF;
+            out[i] = scaled.max(floor_aligned).min(c & !0xFFFF);
         }
     }
-    if protected_sum > target_pool {
+    if small_sum > target_pool {
         return proportional(&cats, target_pool, own_pool);
     }
-    if remaining_own == 0 {
-        return out;
-    }
-    let remaining_target = target_pool.saturating_sub(protected_sum);
-    for (i, &c) in cats.iter().enumerate() {
-        if c > small_floor_bytes {
-            out[i] = if remaining_target >= remaining_own {
-                c & !0xFFFF
-            } else {
-                ((u128::from(c) * u128::from(remaining_target) / u128::from(remaining_own)) as u64)
-                    & !0xFFFF
-            };
+    let total: u64 = out.iter().copied().fold(0u64, u64::saturating_add);
+    if total > target_pool {
+        let large_sum: u64 = cats
+            .iter()
+            .enumerate()
+            .filter(|&(_, &c)| c > small_floor_bytes)
+            .map(|(i, _)| out[i])
+            .fold(0u64, u64::saturating_add);
+        if large_sum > 0 {
+            let remaining_target = target_pool.saturating_sub(small_sum);
+            for (i, &c) in cats.iter().enumerate() {
+                if c > small_floor_bytes {
+                    out[i] = ((u128::from(out[i]) * u128::from(remaining_target)
+                        / u128::from(large_sum)) as u64)
+                        & !0xFFFF;
+                }
+            }
         }
     }
     out
@@ -356,7 +366,8 @@ fn lower_budget() {
         // is in the pager's init and nothing reads them before a hand-out.
         *r = unsafe { at.read_volatile() };
     }
-    let scaled = scale_category_budgets(own, asked, raw, stream_cat_floor_bytes());
+    let floor_bytes = stream_cat_floor_bytes();
+    let scaled = scale_category_budgets(own, asked, raw, floor_bytes);
     let mut categories = [[0u64; 2]; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {
         let at = (t.categories + i * 8) as *mut u64;
@@ -370,10 +381,11 @@ fn lower_budget() {
     BUDGET_FROM.store(from, Relaxed);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
+        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}, small category floor {} MB), its category budgets from {} MB to {} MB",
         own >> 20,
         asked >> 20,
         source,
+        floor_bytes >> 20,
         mb(0),
         mb(1)
     );
@@ -805,8 +817,9 @@ impl State {
 
     /// `n` slots (1 to 16) in a small page of the class, from an existing
     /// page if one has them; a new page adds 64 KiB to the title's count,
-    /// unless it stands at the budget.
-    fn slots(&mut self, t: &Locked, n: u32, gpu: bool) -> Option<usize> {
+    /// unless it stands at the budget. Returns `Err(true)` on budget refusal
+    /// or `Err(false)` on arena room refusal so callers yield only after locks drop.
+    fn slots(&mut self, t: &Locked, n: u32, gpu: bool) -> Result<usize, bool> {
         if n <= 15 {
             let found = (n as usize..=16)
                 .filter_map(|run| self.runs[usize::from(gpu)][run].first().copied())
@@ -816,32 +829,29 @@ impl State {
                 let slot = first_fit(s.used, n).expect("a page indexed by its longest free run has it");
                 s.used |= (((1u32 << n) - 1) as u16) << slot;
                 self.set_small(page, s);
-                reset_budget_refusals();
-                return Some(self.address(page) + slot as usize * SLOT);
+                return Ok(self.address(page) + slot as usize * SLOT);
             }
         }
         let asked = u64::from(n) * SLOT as u64;
         if t.used() == t.budget() {
             refuse(REFUSED_BUDGET, asked);
-            note_budget_refusal();
-            return None;
+            return Err(true);
         }
         self.settle();
         let Some(page) = self.buddy.take(0) else {
             refuse(REFUSED_ROOM, asked);
-            return None;
+            return Err(false);
         };
         if !self.commit(page, 1) {
             self.buddy.give(page, 0);
             refuse(REFUSED_ROOM, asked);
-            return None;
+            return Err(false);
         }
         t.set_used(t.used() + PAGE as u64);
         self.counted += PAGE as u64;
         self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
         add(SMALL_PAGES, 1);
-        reset_budget_refusals();
-        Some(self.address(page))
+        Ok(self.address(page))
     }
 
     /// Gives back `n` slots from `address` (the title's
@@ -949,6 +959,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     if t.used().wrapping_add(total) > t.budget() {
         t.starve();
         refuse(REFUSED_BUDGET, total);
+        drop(t);
         note_budget_refusal();
         return false;
     }
@@ -957,12 +968,19 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
         return false;
     };
+    let mut budget_refused = false;
     let mut done = 0;
     for i in 0..count {
         let s = size(i);
         let gpu = i >= virtuals;
         let at = if s < BIG {
-            st.slots(&t, slots_for(s), gpu)
+            match st.slots(&t, slots_for(s), gpu) {
+                Ok(at) => Some(at),
+                Err(budget) => {
+                    budget_refused = budget;
+                    None
+                }
+            }
         } else {
             st.block(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu })
         };
@@ -986,6 +1004,11 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             }
         }
         add(REFUSED_MAPS, 1);
+        drop(g);
+        drop(t);
+        if budget_refused {
+            note_budget_refusal();
+        }
         return false;
     }
     for i in 0..count {
@@ -1002,6 +1025,8 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     // SAFETY: as above; the title's map takes its first chunk's address as
     // its base (whatever +24 holds when the map is empty).
     unsafe { map.add(8).cast::<u64>().write_unaligned(map.add(24).cast::<u64>().read_unaligned()) };
+    drop(g);
+    drop(t);
     reset_budget_refusals();
     true
 }
@@ -1581,6 +1606,31 @@ mod tests {
         let fallback = scale_category_budgets(200 * MIB, 100 * MIB, all_small, 32 * MIB);
         assert!(fallback.iter().sum::<u64>() <= 100 * MIB);
         assert_eq!(fallback[0], 10 * MIB);
+
+        // Guard: sub-64 KiB small category stays 100% intact (not truncated to 0).
+        let sub_64k = [1000 * MIB, 32 << 10, 0, 0, 0, 0, 0, 0, 0, 0];
+        let scaled_sub = scale_category_budgets(2000 * MIB, 1000 * MIB, sub_64k, 32 * MIB);
+        assert_eq!(scaled_sub[1], 32 << 10);
+
+        // Real GTA VI Series S profile (`own=3977 MiB`, `target=2800 MiB`, sum=1446 MiB):
+        // small categories <= 32 MiB stay 100% intact, and large categories scale proportionally.
+        let gta6 = [
+            1029 * MIB,
+            96 * MIB,
+            100 * MIB,
+            80 * MIB,
+            100 * MIB,
+            16 * MIB,
+            8 * MIB,
+            16 * MIB,
+            1 * MIB,
+            0,
+        ];
+        let scaled_gta6 = scale_category_budgets(3977 * MIB, 2800 * MIB, gta6, 32 * MIB);
+        assert_eq!(scaled_gta6[5..10], [16 * MIB, 8 * MIB, 16 * MIB, 1 * MIB, 0]);
+        assert!(scaled_gta6[0] > 720 * MIB && scaled_gta6[0] <= 725 * MIB);
+        assert!(scaled_gta6[1] < 96 * MIB && scaled_gta6[2] < 100 * MIB);
+        assert!(scaled_gta6.iter().sum::<u64>() <= 2800 * MIB);
 
         // Floor = 0 behaves identically to pure proportional scaling.
         let no_floor = scale_category_budgets(3072 * MIB, 2048 * MIB, cats, 0);

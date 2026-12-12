@@ -1081,11 +1081,8 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 // A depth texture's unordered access is its colour twin's
                 // (the host gives the depth texture none): the barrier is
                 // on the texture shaders write, one of the layer's own.
-                match crate::resource::twin_resource(b.first) {
-                    Some(twin) => {
-                        crate::resource::note_twin_uav_dispatch(b.first);
-                        twin.as_raw().cast_const().cast()
-                    }
+                match crate::resource::twin_resource_for_barrier(b.first) {
+                    Some(twin) => twin.as_raw().cast_const().cast(),
                     None => host(b.first)?,
                 }
             },
