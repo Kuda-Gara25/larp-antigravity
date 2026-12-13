@@ -1537,6 +1537,22 @@ fn set_tier1_ecoqos_priority() {
     }
 }
 
+/// Claims a Tier 1 deferred pipeline under `QUEUE.lock()` so that
+/// `Queue::push` (`NOT_QUEUED -> QUEUED/REQUESTED`) can never race with Tier 1
+/// (`NOT_QUEUED -> MAKING`) and cause a double `Pending::make()`.
+fn claim_tier1_unqueued(p: &Pending) -> bool {
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+        || p.asked.load(Ordering::Relaxed) != u64::MAX
+        || p.warmed.load(Ordering::Relaxed)
+        || p.made.get().is_some()
+    {
+        return false;
+    }
+    p.queue_state.store(MAKING, Ordering::Relaxed);
+    true
+}
+
 fn spawn_tier1_background(tier1: Vec<Arc<Pending>>) {
     if tier1.is_empty() {
         return;
@@ -1567,10 +1583,7 @@ fn spawn_tier1_background(tier1: Vec<Arc<Pending>>) {
                 {
                     continue;
                 }
-                if p.queue_state
-                    .compare_exchange(NOT_QUEUED, MAKING, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_ok()
-                {
+                if claim_tier1_unqueued(&p) {
                     p.make();
                     processed += 1;
                 }
@@ -3562,6 +3575,34 @@ mod tests {
         // The successor's own guard clears it.
         drop(Making::new(&taken.maker, worker_id(5)));
         assert_eq!(taken.maker.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn tier1_claim_serializes_with_queue_push_and_rejects_asked_or_queued() {
+        let mut queue = Queue::new();
+
+        // Fresh unasked pipeline can be claimed by Tier 1; Queue::push then sees MAKING and refuses.
+        let p = pending("pixel", "tier1 fresh");
+        assert!(claim_tier1_unqueued(&p));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
+        assert_eq!(queue.push(&p, REQUESTED), None);
+        assert_eq!(queue.push(&p, QUEUED), None);
+        // Second Tier 1 claim on the same pipeline is rejected.
+        assert!(!claim_tier1_unqueued(&p));
+
+        // Already-queued pipeline cannot be claimed by Tier 1.
+        let q = pending("pixel", "tier1 queued");
+        assert_eq!(queue.push(&q, QUEUED), Some(true));
+        assert!(!claim_tier1_unqueued(&q));
+
+        // Already-asked or already-warmed pipeline cannot be claimed by Tier 1.
+        let asked = pending("pixel", "tier1 asked");
+        asked.asked.store(1, Ordering::Relaxed);
+        assert!(!claim_tier1_unqueued(&asked));
+
+        let warmed = pending("pixel", "tier1 warmed");
+        warmed.warmed.store(true, Ordering::Relaxed);
+        assert!(!claim_tier1_unqueued(&warmed));
     }
 }
 

@@ -336,12 +336,22 @@ fn files() -> &'static HashMap<(ReplacementHash, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
-/// Active replacements that cannot be used with the wide descriptor heap.
+fn count_missing_wide<'a>(files: impl Iterator<Item = &'a File>) -> usize {
+    files
+        .map(|file| {
+            usize::from(file.wide.is_none())
+                + usize::from(file.quad.as_ref().is_some_and(|q| q.wide.is_none()))
+        })
+        .sum()
+}
+
+/// Active replacements (including `.quad` variants) that cannot be used with
+/// the wide descriptor heap.
 pub(super) fn missing_wide_variants() -> usize {
     FOLDER
         .get()
         .and_then(|folder| folder.as_ref().ok())
-        .map_or(0, |files| files.values().filter(|file| file.wide.is_none()).count())
+        .map_or(0, |files| count_missing_wide(files.values()))
 }
 
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
@@ -1640,5 +1650,43 @@ mod env_tests {
             UserData { index: 8, slot: 0, root: RootType::Table, dword: 0 },
         ]);
         assert!(validate_quad_mask_slot(&missing, 17).is_err());
+    }
+
+    #[test]
+    fn missing_wide_variants_counts_missing_quad_wide_entries() {
+        use super::{File, count_missing_wide};
+
+        let empty_file = |name: &str| File {
+            path: PathBuf::from(name),
+            bytes: Vec::new(),
+            digest_set: false,
+            bindings: Vec::new(),
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+            wide: None,
+            od: None,
+            quad: None,
+            quad_mask_dword: None,
+        };
+        let make_file = |has_wide: bool, quad_wide: Option<bool>| {
+            let mut f = empty_file("test.pixel.dxil");
+            f.wide = has_wide.then(|| Box::new(empty_file("heap-2097152/test.pixel.dxil")));
+            f.quad = quad_wide.map(|qw| {
+                let mut q = empty_file("test.pixel.quad.dxil");
+                q.wide = qw.then(|| Box::new(empty_file("heap-2097152/test.pixel.quad.dxil")));
+                q.quad_mask_dword = Some(17);
+                Box::new(q)
+            });
+            f
+        };
+
+        let items = [
+            make_file(true, Some(true)),   // 0 missing
+            make_file(true, None),         // 0 missing
+            make_file(true, Some(false)),  // 1 missing (quad wide)
+            make_file(false, Some(false)), // 2 missing (base wide + quad wide)
+        ];
+        assert_eq!(count_missing_wide(items.iter()), 3);
     }
 }

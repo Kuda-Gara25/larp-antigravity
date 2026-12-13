@@ -2661,6 +2661,42 @@ fn buffer_view_element_bytes(format: DXGI_FORMAT, first: u64, stride: u32, raw: 
     }
 }
 
+/// Whether the host D3D12 device supports `D3D12_FORMAT_SUPPORT1_BUFFER` for
+/// `format`, cached for standard DXGI formats `0..256`. Prevents calling
+/// `CreateShaderResourceView(None, Some(&null_desc), at)` with a texture-only
+/// format (e.g. `*_SRGB` or depth) that would trigger device removal.
+fn typed_buffer_format_supported(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static CACHE: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
+
+    let idx = format.0 as u32 as usize;
+    if idx < CACHE.len() {
+        match CACHE[idx].load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: format,
+        ..Default::default()
+    };
+    // SAFETY: `support` is properly sized and aligned for `D3D12_FEATURE_FORMAT_SUPPORT`.
+    let ok = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            std::ptr::from_mut(&mut support).cast(),
+            size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() as u32,
+        )
+    }
+    .is_ok()
+        && (support.Support1.0 & D3D12_FORMAT_SUPPORT1_BUFFER.0) != 0;
+    if idx < CACHE.len() {
+        CACHE[idx].store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+    }
+    ok
+}
+
 fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bool, width: u64) -> bool {
     let Some(element) = buffer_view_element_bytes(format, first, stride, raw) else {
         return false;
@@ -3376,7 +3412,9 @@ fn buffer_srv_on(
             let host = host()?;
             if raw || stride > 0 {
                 null_buffer_view(at);
-            } else {
+                EMPTY_VIEWS_STAGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Some((None, 0));
+            } else if typed_buffer_format_supported(&host.device, desc.Format) {
                 let null_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
                     Format: desc.Format,
                     ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -3388,15 +3426,15 @@ fn buffer_srv_on(
                         },
                     },
                 };
-                // SAFETY: a valid slot of our heap; D3D12 allows a null resource with a valid typed buffer desc.
+                // SAFETY: a valid slot of our heap; D3D12 allows a null resource with a host-supported typed buffer desc.
                 unsafe {
                     host.device
                         .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null_desc), at)
                 };
                 crate::shows::wrote(at, None, "null");
+                EMPTY_VIEWS_STAGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Some((None, 0));
             }
-            EMPTY_VIEWS_STAGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Some((None, 0));
         }
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
