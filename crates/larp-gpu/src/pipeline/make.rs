@@ -1447,6 +1447,145 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
 /// variant is handled by [`ready`], including its usual cache lookup.
 /// `LARP_QUAD_PREWARM=1` ([`quad_prewarm`]) adds the variant of every
 /// pipeline that can take the mask.
+/// `LARP_PREWARM_MODE`: controls which historical pipelines block the menu hold (`HOLD`).
+/// - `drawn_first` (default): only Tier 0 (all compute + previously drawn graphics + quad variants)
+///   blocks the menu hold; remaining undrawn graphics go to Tier 1 per [`UndrawnMode`].
+/// - `all`: legacy behavior queuing every listed pipeline into menu hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrewarmMode {
+    DrawnFirst,
+    All,
+}
+
+/// `LARP_PREWARM_UNDRAWN`: how Tier 1 (undrawn historical graphics pipelines) is handled
+/// when `PrewarmMode::DrawnFirst` is active.
+/// - `background` (default): 1 dedicated EcoQoS thread warms blobs gently after menu hold ends
+///   whenever `SystemCommit::headroom() > 4 GiB` and the main worker queue is idle.
+/// - `off`: strictly on-demand via `ready()`.
+/// - `menu`: queue into menu hold (same as `PrewarmMode::All`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UndrawnMode {
+    Background,
+    Off,
+    Menu,
+}
+
+const TIER1_MIN_COMMIT_HEADROOM: u64 = 4 << 30;
+
+fn parse_prewarm_mode(raw: Option<&str>, preload: bool) -> PrewarmMode {
+    if preload {
+        return PrewarmMode::All;
+    }
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("all") => PrewarmMode::All,
+        _ => PrewarmMode::DrawnFirst,
+    }
+}
+
+fn parse_prewarm_undrawn(raw: Option<&str>, preload: bool) -> UndrawnMode {
+    if preload {
+        return UndrawnMode::Menu;
+    }
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("off" | "0" | "none") => UndrawnMode::Off,
+        Some("menu" | "all") => UndrawnMode::Menu,
+        _ => UndrawnMode::Background,
+    }
+}
+
+fn is_tier0_listed(
+    compute: bool,
+    drawn: bool,
+    has_quad_variant: bool,
+    is_quad_variant: bool,
+    mode: PrewarmMode,
+    undrawn: UndrawnMode,
+) -> bool {
+    mode == PrewarmMode::All
+        || undrawn == UndrawnMode::Menu
+        || compute
+        || drawn
+        || has_quad_variant
+        || is_quad_variant
+}
+
+fn prewarm_settings() -> (PrewarmMode, UndrawnMode) {
+    static SETTINGS: OnceLock<(PrewarmMode, UndrawnMode)> = OnceLock::new();
+    *SETTINGS.get_or_init(|| {
+        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
+        let mode = parse_prewarm_mode(std::env::var("LARP_PREWARM_MODE").ok().as_deref(), preload);
+        let undrawn = parse_prewarm_undrawn(std::env::var("LARP_PREWARM_UNDRAWN").ok().as_deref(), preload);
+        tracing::info!(
+            mode = ?mode,
+            undrawn = ?undrawn,
+            preload,
+            "pipelines: tiered prewarm policy (LARP_PREWARM_MODE / LARP_PREWARM_UNDRAWN)"
+        );
+        (mode, undrawn)
+    })
+}
+
+fn set_tier1_ecoqos_priority() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_PRIORITY_IDLE,
+    };
+    // SAFETY: plain call on our own background worker thread's pseudo handle.
+    unsafe {
+        if SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN as i32) == 0 {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
+        }
+    }
+}
+
+fn spawn_tier1_background(tier1: Vec<Arc<Pending>>) {
+    if tier1.is_empty() {
+        return;
+    }
+    let total = tier1.len();
+    let spawned = std::thread::Builder::new()
+        .name("larp-pipelines-tier1".into())
+        .spawn(move || {
+            set_tier1_ecoqos_priority();
+            let mut processed = 0u64;
+            for p in tier1 {
+                // Never compete with Tier 0 menu hold.
+                while holding_input() {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                // Yield whenever active gameplay pipeline requests or workers are busy.
+                while WAITING.load(Ordering::Relaxed) > 0 || BUSY.load(Ordering::Relaxed) > 0 {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                // Respect > 4 GiB system commit headroom guard before warming another blob.
+                while SystemCommit::sample().is_some_and(|c| c.headroom() <= TIER1_MIN_COMMIT_HEADROOM) {
+                    std::thread::sleep(Duration::from_millis(1000));
+                }
+                if p.made.get().is_some()
+                    || p.warmed.load(Ordering::Relaxed)
+                    || super::skipped_shader(&p.shaders).is_some()
+                    || p.shaders.is_empty()
+                {
+                    continue;
+                }
+                if p.queue_state
+                    .compare_exchange(NOT_QUEUED, MAKING, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    p.make();
+                    processed += 1;
+                }
+            }
+            tracing::info!(
+                total,
+                processed,
+                "pipelines: Tier 1 EcoQoS background prewarm finished"
+            );
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "pipelines: failed to spawn Tier 1 EcoQoS background thread");
+    }
+}
+
 fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
@@ -1454,36 +1593,50 @@ fn listed() {
         // Before any listed pipeline is queued: those it names are then
         // passed over undescribed (`Pending::make`).
         super::manifest::load();
+        let (mode, undrawn) = prewarm_settings();
         let with_variant = super::created::quads();
-        let [mut queued, mut variants] = [0u64; 2];
+        let [mut queued, mut variants, mut deferred_count] = [0u64; 3];
+        let mut tier0: Vec<Arc<Pending>> = Vec::new();
+        let mut tier1: Vec<Arc<Pending>> = Vec::new();
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
         // does not read and key them again; only when both read whole.
         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
             let p = shared(pending);
-            queue(&p);
-            queued += 1;
-            // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
-            // quad sample mask (the title's dithered fade-in), not only those
-            // an earlier run's draw asked a variant of. An unseen variant is
-            // not ready at its first fade-in draw: since v1.2.1 that draw is
-            // drawn whole with the base pipeline until the workers have made
-            // it (by default), or waits for it to be compiled on the draw
-            // thread, 0.3-1.8 s each (83 of one run's 93 in-play compiles),
-            // with `LARP_QUAD_VARIANT_WAIT=1`. Prewarmed, it is made here and
-            // kept (`keeps_quad_variant`), so it is ready. Guessing is why it
-            // is opt-in: #109 narrowed the startup prewarm to the variants
-            // used before, as guessed ones caused real creations on warm
-            // starts. `takes_quad_mask` keeps the guess to pipelines that can
-            // take the mask at all.
-            if let Some(g) = p.graphics.as_deref()
-                && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
-            {
-                queue(&shared(Pending::quad_of(&p)));
+            let compute = p.computes();
+            let drawn = !compute && drawn_before(p.key());
+            let has_quad = p
+                .graphics
+                .as_deref()
+                .is_some_and(|g| with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()));
+            if is_tier0_listed(compute, drawn, has_quad, false, mode, undrawn) {
+                tier0.push(p.clone());
+                queued += 1;
+            } else {
+                deferred_count += 1;
+                if undrawn == UndrawnMode::Background {
+                    tier1.push(p.clone());
+                }
+            }
+            if has_quad {
+                tier0.push(shared(Pending::quad_of(&p)));
                 variants += 1;
             }
             p
         }));
+        // Prefetch Tier 0 blobs sequentially from `pipelines.lib` before workers wake.
+        let tier0_blob_names: Vec<String> = tier0
+            .iter()
+            .filter_map(|p| super::manifest::expected(p.key()))
+            .collect();
+        let tier0_refs: Vec<&str> = tier0_blob_names.iter().map(String::as_str).collect();
+        let prefetched = super::blobs::prefetch_names(&tier0_refs);
+        for p in &tier0 {
+            queue(p);
+        }
+        if undrawn == UndrawnMode::Background && !tier1.is_empty() {
+            spawn_tier1_background(tier1);
+        }
         let without_shader = match read {
             Some(Ok(read)) => {
                 let n = read.without_shader;
@@ -1497,18 +1650,20 @@ fn listed() {
             None => 0,
         };
         tracing::info!(
-            listed = queued + without_shader,
-            queued,
+            listed = queued + deferred_count + without_shader,
+            tier0_queued = queued,
+            tier1_deferred = deferred_count,
             quad_mask_variants = variants,
+            prefetched_blobs = prefetched,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        LISTED_QUEUED.store(true, Ordering::Release);
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        LISTED_QUEUED.store(true, Ordering::Release);
     }
     progress();
 }
@@ -3433,5 +3588,38 @@ mod leave_out_tests {
         assert_eq!(invalid, ["all", "not-a-hash", "0x", "1234"]);
         assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
         assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
+    }
+}
+
+#[cfg(test)]
+mod tiered_prewarm_tests {
+    use super::{
+        PrewarmMode, UndrawnMode, is_tier0_listed, parse_prewarm_mode, parse_prewarm_undrawn,
+    };
+
+    #[test]
+    fn tiered_prewarm_separates_tier0_menu_hold_from_tier1_undrawn_and_honors_overrides() {
+        assert_eq!(parse_prewarm_mode(None, false), PrewarmMode::DrawnFirst);
+        assert_eq!(parse_prewarm_mode(Some("drawn_first"), false), PrewarmMode::DrawnFirst);
+        assert_eq!(parse_prewarm_mode(Some("all"), false), PrewarmMode::All);
+        assert_eq!(parse_prewarm_mode(None, true), PrewarmMode::All);
+
+        assert_eq!(parse_prewarm_undrawn(None, false), UndrawnMode::Background);
+        assert_eq!(parse_prewarm_undrawn(Some("background"), false), UndrawnMode::Background);
+        assert_eq!(parse_prewarm_undrawn(Some("off"), false), UndrawnMode::Off);
+        assert_eq!(parse_prewarm_undrawn(Some("menu"), false), UndrawnMode::Menu);
+        assert_eq!(parse_prewarm_undrawn(Some("off"), true), UndrawnMode::Menu);
+
+        // Default drawn_first + background: compute, drawn graphics, and quad variants are Tier 0;
+        // undrawn non-compute graphics defer to Tier 1 so HOLD releases without waiting on them.
+        assert!(is_tier0_listed(true, false, false, false, PrewarmMode::DrawnFirst, UndrawnMode::Background));
+        assert!(is_tier0_listed(false, true, false, false, PrewarmMode::DrawnFirst, UndrawnMode::Background));
+        assert!(is_tier0_listed(false, false, true, false, PrewarmMode::DrawnFirst, UndrawnMode::Background));
+        assert!(is_tier0_listed(false, false, false, true, PrewarmMode::DrawnFirst, UndrawnMode::Background));
+        assert!(!is_tier0_listed(false, false, false, false, PrewarmMode::DrawnFirst, UndrawnMode::Background));
+
+        // Legacy override (`all` or `menu`) routes undrawn graphics back into Tier 0 menu hold.
+        assert!(is_tier0_listed(false, false, false, false, PrewarmMode::All, UndrawnMode::Background));
+        assert!(is_tier0_listed(false, false, false, false, PrewarmMode::DrawnFirst, UndrawnMode::Menu));
     }
 }

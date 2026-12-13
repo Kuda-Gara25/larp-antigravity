@@ -19,8 +19,10 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READONLY, UnmapViewOfFile,
+    CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READONLY,
+    PrefetchVirtualMemory, UnmapViewOfFile, WIN32_MEMORY_RANGE_ENTRY,
 };
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 const MAGIC: &[u8; 8] = b"LARPPK01";
 const VERSION: u32 = 1;
@@ -314,6 +316,57 @@ impl PackStore {
         let _ = &self.path;
         Ok(true)
     }
+
+    /// Hints the Windows virtual memory manager to sequentially read the mapped
+    /// byte ranges for `names` from `pipelines.lib`, sorted ascending by file
+    /// `data_offset` and batched per 128 entries via `PrefetchVirtualMemory`.
+    /// Returns the number of unique mapped blob ranges submitted.
+    pub(crate) fn prefetch_names(&self, names: &[&str]) -> usize {
+        const BATCH: usize = 128;
+        if names.is_empty() {
+            return 0;
+        }
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let Some(mapped) = &inner.mapped else {
+            return 0;
+        };
+        let mut ranges: Vec<(u64, usize)> = Vec::with_capacity(names.len());
+        for name in names {
+            let Some(key) = name_key(name) else { continue };
+            let Some(&meta) = inner.index.get(&key) else { continue };
+            let start = meta.data_offset as usize;
+            let len = meta.len as usize;
+            if len == 0 || start.checked_add(len).is_none_or(|end| end > mapped.len) {
+                continue;
+            }
+            ranges.push((meta.data_offset, len));
+        }
+        if ranges.is_empty() {
+            return 0;
+        }
+        ranges.sort_unstable_by_key(|&(off, _)| off);
+        ranges.dedup_by_key(|r| r.0);
+
+        let base = mapped.view.Value.cast::<u8>();
+        let mut entries = [WIN32_MEMORY_RANGE_ENTRY {
+            VirtualAddress: std::ptr::null_mut(),
+            NumberOfBytes: 0,
+        }; BATCH];
+        // SAFETY: `mapped` is held alive under `inner` read lock for the duration
+        // of every `PrefetchVirtualMemory` call, and every `(off, len)` was
+        // bounds-checked against `mapped.len`.
+        unsafe {
+            let proc_handle = GetCurrentProcess();
+            for chunk in ranges.chunks(BATCH) {
+                for (dst, &(off, len)) in entries.iter_mut().zip(chunk.iter()) {
+                    dst.VirtualAddress = base.add(off as usize).cast();
+                    dst.NumberOfBytes = len;
+                }
+                let _ = PrefetchVirtualMemory(proc_handle, chunk.len(), entries.as_ptr(), 0);
+            }
+        }
+        ranges.len()
+    }
 }
 
 #[cfg(test)]
@@ -374,6 +427,9 @@ mod tests {
             let store = PackStore::open(&dir).expect("reopen after replace");
             assert_eq!(store.get(name_a).unwrap().as_ref(), b"compiled-pipeline-blob-alpha-v2");
             assert_eq!(store.get(name_b).unwrap().as_ref(), blob_b);
+            // Prefetch deduplicates, ignores missing/invalid keys, and submits sorted mapped ranges.
+            let prefetched = store.prefetch_names(&[name_b, name_a, name_a, "invalid", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]);
+            assert_eq!(prefetched, 2);
         }
 
         let _ = std::fs::remove_dir_all(&dir);

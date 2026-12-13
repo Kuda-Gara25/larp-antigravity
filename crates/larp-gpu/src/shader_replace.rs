@@ -47,7 +47,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use larp_shader::emit::{
     HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_DATA_SPACE,
-    USER_GROUP_BASE, UserData,
+    USER_GROUP_BASE, USER_QUAD_MASK, UserData,
 };
 use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
 
@@ -164,6 +164,11 @@ struct File {
     wide: Option<Box<File>>,
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
+    /// Optional quad-mask variant (`<hash>.pixel.quad.dxil`) compiled with `-DLARP_QUAD_MASK=1`.
+    quad: Option<Box<File>>,
+    /// Exact `UserData` dword index compiled into a `.quad.dxil` variant for `USER_QUAD_MASK`
+    /// (loaded from `<hash>.pixel.quad.slot`; verified strictly against `HostShader::user_data`).
+    quad_mask_dword: Option<u32>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -395,6 +400,11 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
+    let (quad_sidecars, paths): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".quad.dxil") || n.ends_with(".quad.slot"))
+    });
     for path in paths {
         match load(&path) {
             Ok((key, file)) => {
@@ -404,6 +414,20 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
                 refused += 1;
                 tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
             }
+        }
+    }
+    // Any orphan `.quad.dxil` / `.quad.slot` without a matching base pixel replacement is warned once.
+    for path in quad_sidecars {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let suffix = if name.ends_with(".quad.dxil") { ".quad.dxil" } else { ".quad.slot" };
+        let ok = key(name, suffix)
+            .is_some_and(|(hash, stage, _)| stage == "pixel" && files.contains_key(&(hash, stage)));
+        if !ok {
+            refused += 1;
+            tracing::warn!(
+                file = %path.display(),
+                "quad-mask shader sidecar refused: expected <16 hex>.pixel{suffix} beside a usable pixel replacement"
+            );
         }
     }
     for path in declarations {
@@ -474,10 +498,20 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
 }
 
 fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Option<File> {
+    load_variant_with_suffix(path, ".dxil", base, label, refused)
+}
+
+fn load_variant_with_suffix(
+    path: &Path,
+    suffix: &str,
+    base: &File,
+    label: &str,
+    refused: &mut u64,
+) -> Option<File> {
     if !path.is_file() {
         return None;
     }
-    match load(path) {
+    match load_with_suffix(path, suffix) {
         Ok((_, mut variant)) => {
             variant.views.clone_from(&base.views);
             variant.interface.clone_from(&base.interface);
@@ -490,6 +524,13 @@ fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Opt
             None
         }
     }
+}
+
+fn read_quad_slot(path: &Path) -> Result<u32, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable quad slot file: {e}"))?;
+    text.trim()
+        .parse::<u32>()
+        .map_err(|_| format!("invalid USER_QUAD_MASK dword index {:?}", text.trim()))
 }
 
 fn compact(
@@ -508,7 +549,7 @@ fn compact(
 /// A variant inherits the portable file's interface and structure views.
 /// Only installed replacements qualify, so removing one also removes its variant.
 fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64) {
-    for file in files.values_mut() {
+    for ((hash, stage), file) in files.iter_mut() {
         let fname = file
             .path
             .file_name()
@@ -524,6 +565,41 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             )
             .map(Box::new);
             file.od = Some(Box::new(od));
+        }
+        if *stage == "pixel" {
+            let quad_name = format!("{hash}.pixel.quad.dxil");
+            let quad_path = dir.join(&quad_name);
+            if quad_path.is_file() {
+                let slot_path = dir.join(format!("{hash}.pixel.quad.slot"));
+                match read_quad_slot(&slot_path) {
+                    Ok(dword) => {
+                        if let Some(mut quad) =
+                            load_variant_with_suffix(&quad_path, ".quad.dxil", file, "quad-mask", refused)
+                        {
+                            quad.quad_mask_dword = Some(dword);
+                            if let Some(mut quad_wide) = load_variant_with_suffix(
+                                &dir.join("heap-2097152").join(&quad_name),
+                                ".quad.dxil",
+                                file,
+                                "quad-mask wide",
+                                refused,
+                            ) {
+                                quad_wide.quad_mask_dword = Some(dword);
+                                quad.wide = Some(Box::new(quad_wide));
+                            }
+                            file.quad = Some(Box::new(quad));
+                        }
+                    }
+                    Err(why) => {
+                        *refused += 1;
+                        tracing::warn!(
+                            file = %quad_path.display(),
+                            slot_file = %slot_path.display(),
+                            "quad-mask shader replacement refused: {why}"
+                        );
+                    }
+                }
+            }
         }
     }
 }
@@ -703,11 +779,15 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
 fn load(path: &Path) -> Result<((String, &'static str), File), String> {
+    load_with_suffix(path, ".dxil")
+}
+
+fn load_with_suffix(path: &Path, suffix: &str) -> Result<((String, &'static str), File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let Some((hash, stage, kind)) = key(name, ".dxil") else {
-        return Err(
-            "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
-        );
+    let Some((hash, stage, kind)) = key(name, suffix) else {
+        return Err(format!(
+            "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>{suffix} (or .views, a declaration)"
+        ));
     };
     let mut bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
     let c = Container::parse(&bytes).map_err(|e| format!("its container does not parse ({e})"))?;
@@ -738,6 +818,8 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         interface: None,
         wide: None,
         od: None,
+        quad: None,
+        quad_mask_dword: None,
     };
     Ok(((hash, stage), file))
 }
@@ -1069,6 +1151,116 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         "shader replaced"
     );
     Some(&file.path)
+}
+
+/// Validates that a quad-mask replacement's compiled `USER_QUAD_MASK` dword
+/// matches the translated host shader interface (Invariant #6: zero silent
+/// fallback or random dword reads).
+fn validate_quad_mask_slot(host: &HostShader, expected_dword: u32) -> Result<(), String> {
+    let actual = host
+        .user_data
+        .iter()
+        .find(|u| u.root == RootType::Other(USER_QUAD_MASK))
+        .map(|u| u.index);
+    match actual {
+        Some(idx) if idx == expected_dword => {
+            if host.user_data_dwords() <= expected_dword {
+                Err(format!(
+                    "host user_data_dwords ({}) does not cover USER_QUAD_MASK dword {expected_dword}",
+                    host.user_data_dwords()
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        Some(idx) => Err(format!(
+            "USER_QUAD_MASK slot mismatch: translation placed USER_QUAD_MASK at dword {idx}, replacement expects dword {expected_dword}"
+        )),
+        None => Err(format!(
+            "translation interface declares no USER_QUAD_MASK dword (replacement expects dword {expected_dword})"
+        )),
+    }
+}
+
+/// Applies `file` (a validated `.pixel.quad.dxil`) to `host`, verifying both
+/// the exact `USER_QUAD_MASK` user-data slot and every PSV0 binding.
+fn apply_quad_file(hash: &str, file: &File, host: &mut HostShader) -> Result<(), String> {
+    let expected_dword = file
+        .quad_mask_dword
+        .ok_or_else(|| "quad-mask replacement has no declared USER_QUAD_MASK dword".to_owned())?;
+    validate_quad_mask_slot(host, expected_dword)?;
+    let with = with_views(host, &file.views)?;
+    let undeclared = file.bindings.iter().find_map(|b| {
+        let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
+        (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
+    });
+    if let Some(b) = undeclared {
+        return Err(format!(
+            "it binds {b}, which the host does not declare for this program (it declares: {})",
+            interface(&with)
+        ));
+    }
+    *host = with;
+    host.dxil = file.bytes.clone();
+    host.half_views.clear();
+    host.half_accesses = 0;
+    host.slot_views = host
+        .user_data
+        .iter()
+        .filter(|u| u.root == RootType::Table)
+        .map(|u| (u.slot, larp_shader::emit::EVERY_ENTRY))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    host.lds_meetings = [0; 2];
+    tracing::info!(
+        hash,
+        stage = "pixel",
+        file = %file.path.display(),
+        quad_mask_dword = expected_dword,
+        size = file.bytes.len(),
+        blake3 = %&blake3::hash(&file.bytes).to_hex()[..16],
+        interface = %interface(host),
+        "quad-mask shader replaced"
+    );
+    Ok(())
+}
+
+/// Whether a usable quad-mask variant (`<hash>.pixel.quad.dxil`) is loaded for
+/// pixel program `hash` under the active descriptor heap limit.
+pub(crate) fn has_quad(hash: &str) -> bool {
+    entry(hash, "pixel")
+        .and_then(|base| base.quad.as_deref())
+        .and_then(pick_heap_variant)
+        .is_some()
+}
+
+/// Applies the loaded quad-mask pixel replacement (`<hash>.pixel.quad.dxil`) to
+/// a quad-masked translation `host`. Refuses with a clear warning if the
+/// `USER_QUAD_MASK` slot or any `PSV0` binding does not match (Invariant #6).
+pub(crate) fn apply_quad(hash: &str, host: &mut HostShader) -> bool {
+    let Some(file) = entry(hash, "pixel")
+        .and_then(|base| base.quad.as_deref())
+        .and_then(pick_heap_variant)
+    else {
+        return false;
+    };
+    match apply_quad_file(hash, file, host) {
+        Ok(()) => {
+            REPLACED.fetch_add(1, Relaxed);
+            true
+        }
+        Err(why) => {
+            REFUSED.fetch_add(1, Relaxed);
+            tracing::warn!(
+                hash,
+                stage = "pixel",
+                file = %file.path.display(),
+                "quad-mask shader replacement refused: {why}"
+            );
+            false
+        }
+    }
 }
 
 /// Program `hash` of `stage` does not translate: said if the folder has a
@@ -1405,5 +1597,48 @@ mod env_tests {
         assert_eq!(named_folder(OsStr::new(r"D:\larp\shader-replace")), Some(PathBuf::from(r"D:\larp\shader-replace")));
         // Only spaces: as if unset, the default folders are looked for.
         assert_eq!(named_folder(OsStr::new("  ")), None);
+    }
+
+    #[test]
+    fn quad_mask_slot_validation_enforces_exact_match_and_rejects_mismatch() {
+        use super::validate_quad_mask_slot;
+        use larp_shader::emit::{HostShader, USER_QUAD_MASK, UserData};
+        use larp_shader::{HwStage, RootType};
+
+        let make_host = |user_data: Vec<UserData>| HostShader {
+            stage: HwStage::Ps,
+            dxil: Vec::new(),
+            user_data,
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        };
+
+        // Matching USER_QUAD_MASK at dword 17 succeeds.
+        let ok_host = make_host(vec![
+            UserData { index: 8, slot: 0, root: RootType::Table, dword: 0 },
+            UserData { index: 17, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 },
+        ]);
+        assert!(validate_quad_mask_slot(&ok_host, 17).is_ok());
+
+        // Slot mismatch (translation placed USER_QUAD_MASK at 18, replacement expects 17) is refused.
+        let wrong_slot = make_host(vec![
+            UserData { index: 18, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 },
+        ]);
+        assert!(validate_quad_mask_slot(&wrong_slot, 17).is_err());
+
+        // Missing USER_QUAD_MASK is refused.
+        let missing = make_host(vec![
+            UserData { index: 8, slot: 0, root: RootType::Table, dword: 0 },
+        ]);
+        assert!(validate_quad_mask_slot(&missing, 17).is_err());
     }
 }

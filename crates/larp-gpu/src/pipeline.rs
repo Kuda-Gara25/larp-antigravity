@@ -266,27 +266,41 @@ impl Shader {
         timed(
             &self.quad,
             || {
-                if self.stage != "pixel" || self.translated()?.replaced {
-                    if self.stage == "pixel" {
-                        tracing::warn!(
-                            hash = %self.hash,
-                            "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
-                             mask are drawn whole"
-                        );
-                    }
+                if self.stage != "pixel" {
+                    return None;
+                }
+                let base_replaced = self.translated()?.replaced;
+                if base_replaced && !crate::shader_replace::has_quad(&self.hash) {
+                    tracing::warn!(
+                        hash = %self.hash,
+                        "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
+                         mask are drawn whole"
+                    );
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
                 let done = translate(&self.container, true);
                 drop(zone);
                 match done {
-                    Ok(t) => {
+                    Ok(mut t) => {
+                        if base_replaced {
+                            if !crate::shader_replace::apply_quad(&self.hash, &mut t.host) {
+                                tracing::warn!(
+                                    hash = %self.hash,
+                                    "quad mask variant: replacement refused (slot/binding mismatch), its draws with \
+                                     a quad sample mask are drawn whole"
+                                );
+                                return None;
+                            }
+                            t.replaced = true;
+                        }
                         let first = depth_first(&self.container);
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
                             hash = %self.hash,
                             depth_tested_first_on_the_console = first,
                             stores,
+                            replaced = t.replaced,
                             "quad mask variant: translated"
                         );
                         #[cfg(feature = "diagnostics")]

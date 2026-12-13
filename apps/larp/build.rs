@@ -99,6 +99,24 @@ fn dxc() -> PathBuf {
     "dxc".into()
 }
 
+/// Parses optional `// LARP_QUAD_MASK_VARIANT ud=<dword>` directive from a pixel shader source.
+fn quad_mask_ud_dword(source: &str) -> Option<u32> {
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("// LARP_QUAD_MASK_VARIANT") {
+            for token in rest.split_whitespace() {
+                if let Some(val) = token.strip_prefix("ud=")
+                    && let Ok(dword) = val.parse::<u32>()
+                {
+                    return Some(dword);
+                }
+            }
+            return Some(17);
+        }
+    }
+    None
+}
+
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
 fn compile(
@@ -108,6 +126,7 @@ fn compile(
     profile: &str,
     heap_size: Option<u32>,
     opt_flag: &str,
+    quad_mask_dword: Option<u32>,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -116,6 +135,10 @@ fn compile(
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
         command.arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
+    }
+    if let Some(dword) = quad_mask_dword {
+        command.arg("-DLARP_QUAD_MASK=1");
+        command.arg(format!("-DLARP_QUAD_MASK_UD_DWORD={dword}u"));
     }
     let run = command
         .arg(from)
@@ -156,7 +179,7 @@ fn replacements() {
     let mut include = None;
     newest_include(&shaders, &mut include);
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, Option<u32>)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -183,23 +206,43 @@ fn replacements() {
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
-        let variants: Vec<(PathBuf, Option<u32>, &str)> = [
-            (out.clone(), uses_layout.then_some(1_000_000), "-O3"),
+        let quad_dword = if profile == "ps_6_6" { quad_mask_ud_dword(&source) } else { None };
+        let variants: Vec<(PathBuf, String, Option<u32>, &str, Option<u32>)> = [
+            (out.clone(), format!("{name}.dxil"), uses_layout.then_some(1_000_000), "-O3", None),
         ]
         .into_iter()
-        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3")))
-        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od")))
+        .chain(uses_layout.then(|| {
+            (out.join("heap-2097152"), format!("{name}.dxil"), Some(2_097_152), "-O3", None)
+        }))
+        .chain(needs_nvidia_od.then(|| {
+            (out.join("nvidia-od"), format!("{name}.dxil"), uses_layout.then_some(1_000_000), "-Od", None)
+        }))
         .chain((needs_nvidia_od && uses_layout).then(|| {
-            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od")
+            (out.join("nvidia-od").join("heap-2097152"), format!("{name}.dxil"), Some(2_097_152), "-Od", None)
+        }))
+        .chain(quad_dword.map(|dword| {
+            (out.clone(), format!("{name}.quad.dxil"), uses_layout.then_some(1_000_000), "-O3", Some(dword))
+        }))
+        .chain(quad_dword.filter(|_| uses_layout).map(|dword| {
+            (out.join("heap-2097152"), format!("{name}.quad.dxil"), Some(2_097_152), "-O3", Some(dword))
         }))
         .collect();
-        for (dir, heap_size, opt_flag) in variants {
+        if let Some(dword) = quad_dword {
+            let slot_path = out.join(format!("{name}.quad.slot"));
+            let want = format!("{dword}\n");
+            if std::fs::read_to_string(&slot_path).ok().as_deref() != Some(want.as_str())
+                && let Err(e) = std::fs::write(&slot_path, want)
+            {
+                failed.push(format!("{}: {e}", slot_path.display()));
+            }
+        }
+        for (dir, filename, heap_size, opt_flag, quad_mask_dword) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-            let to = dir.join(format!("{name}.dxil"));
+            let to = dir.join(filename);
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag));
+            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, quad_mask_dword));
         }
     }
     if !jobs.is_empty() {
@@ -209,9 +252,9 @@ fn replacements() {
         const HEAVY_SHADER_BYTES: u64 = 150 * 1024;
         let (serial_jobs, parallel_jobs_list): (Vec<_>, Vec<_>) = jobs
             .into_iter()
-            .partition(|(from, _, _, _, _)| std::fs::metadata(from).is_ok_and(|m| m.len() > HEAVY_SHADER_BYTES));
-        for (from, to, profile, heap_size, opt_flag) in serial_jobs {
-            if let Err(e) = compile(&compiler, from, &to, profile, heap_size, opt_flag) {
+            .partition(|(from, _, _, _, _, _)| std::fs::metadata(from).is_ok_and(|m| m.len() > HEAVY_SHADER_BYTES));
+        for (from, to, profile, heap_size, opt_flag, quad_mask_dword) in serial_jobs {
+            if let Err(e) = compile(&compiler, from, &to, profile, heap_size, opt_flag, quad_mask_dword) {
                 failed.push(e);
             }
         }
@@ -224,10 +267,14 @@ fn replacements() {
                     scope.spawn(|| {
                         loop {
                             let index = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(&(from, ref to, profile, heap_size, opt_flag)) = parallel_jobs_list.get(index) else {
+                            let Some(&(from, ref to, profile, heap_size, opt_flag, quad_mask_dword)) =
+                                parallel_jobs_list.get(index)
+                            else {
                                 break;
                             };
-                            if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag) {
+                            if let Err(e) =
+                                compile(&compiler, from, to, profile, heap_size, opt_flag, quad_mask_dword)
+                            {
                                 compile_failed.lock().unwrap().push((index, e));
                             }
                         }

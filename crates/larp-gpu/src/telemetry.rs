@@ -16,7 +16,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const BUILD_LABEL: &str = "Larp-Antigravity-0.7.1-g2";
+const BUILD_LABEL: &str = "Larp-Antigravity-0.7.1-g3";
 const STUTTER_THRESHOLD_US: u32 = 50_000;
 const MAX_INTERVAL_HISTORY: usize = 120_000;
 const MAX_HOTSPOT_ENTRIES: usize = 256;
@@ -434,7 +434,7 @@ impl SessionState {
 
         let caps_json = match crate::capabilities::current() {
             Some(c) => format!(
-                "{{\"rt_tier\":\"{}\",\"mesh_tier\":\"{}\",\"enhanced_barriers\":{},\"dxr_1_2_ready\":{},\"ser_supported\":{},\"uma\":{},\"cache_coherent_uma\":{},\"dlssd_dll\":{},\"nvml\":{},\"async_compute\":{},\"pipeline_pack\":{},\"vram_governor\":{},\"rt_build_mode\":\"{}\",\"rt_static_fast_trace\":{},\"native_16bit_ops\":{}}}",
+                "{{\"rt_tier\":\"{}\",\"mesh_tier\":\"{}\",\"enhanced_barriers\":{},\"dxr_1_2_ready\":{},\"ser_supported\":{},\"uma\":{},\"cache_coherent_uma\":{},\"dlssd_dll\":{},\"nvml\":{},\"async_compute\":{},\"pipeline_pack\":{},\"vram_governor\":{},\"rt_build_mode\":\"{}\",\"rt_static_fast_trace\":{},\"rt_tlas_fast_trace\":{},\"native_16bit_ops\":{}}}",
                 c.raytracing_tier,
                 c.mesh_shader_tier,
                 c.enhanced_barriers,
@@ -449,6 +449,7 @@ impl SessionState {
                 c.vram_governor_enabled,
                 c.rt_build_mode,
                 c.rt_static_fast_trace,
+                c.rt_tlas_fast_trace,
                 c.native_16bit_ops,
             ),
             None => "null".to_owned(),
@@ -488,6 +489,8 @@ impl SessionState {
         let dt_live_mb = dt_live_bytes as f64 / (1024.0 * 1024.0);
         let (stream_refusals, stream_refused_bytes) = crate::pager::refusal_stats();
         let stream_refused_mb = stream_refused_bytes as f64 / (1024.0 * 1024.0);
+        let (rt_blas_compacted, rt_blas_saved_bytes) = crate::rt::compaction_stats();
+        let rt_blas_saved_mb = rt_blas_saved_bytes as f64 / (1024.0 * 1024.0);
         let rr_active = crate::rr::asked();
         let cfg_upscaler = env_json_str("LARP_UPSCALER", "default");
         let cfg_scale = env_json_str("LARP_UPSCALER_SCALE", "default");
@@ -500,13 +503,14 @@ impl SessionState {
             .into_iter()
             .map(|(name, e)| {
                 format!(
-                    "{{\"name\":\"{}\",\"kind\":\"{}\",\"calls\":{},\"total_ms\":{:.2},\"max_ms\":{:.2},\"compiled\":{}}}",
+                    "{{\"name\":\"{}\",\"kind\":\"{}\",\"calls\":{},\"total_ms\":{:.2},\"max_ms\":{:.2},\"compiled\":{},\"from_blob\":{}}}",
                     name,
                     e.kind,
                     e.calls,
                     e.total_us as f64 / 1000.0,
                     e.max_us as f64 / 1000.0,
                     e.compiled,
+                    !e.compiled,
                 )
             })
             .collect();
@@ -546,7 +550,7 @@ impl SessionState {
                 "  \"v06_wave3\": {{\"licm_hoisted\":{},\"fast_math_simplified\":{},\"fast_shader_math\":{},\"rt_skip_procedural_sites\":{}}},\n",
                 "  \"v07_wave1\": {{\"placement_mode\":\"{}\",\"soft_cpuset_binds\":{},\"hard_affinity_binds\":{},\"sendprep_splits\":{},\"sendprep_groups\":{},\"sendprep_3plus_splits\":{},\"telemetry_ecoqos\":{}}},\n",
                 "  \"v07_wave2\": {{\"shader_replace_usable\":{},\"shader_replace_applied\":{},\"shader_replace_refused\":{},\"foliage_6539_loaded\":{},\"foliage_64ea_loaded\":{},\"foliage_6539_applied\":{},\"foliage_64ea_applied\":{},\"depth_twin_eligible\":{},\"depth_twin_materialized\":{},\"depth_twin_saved_mb\":{:.1},\"depth_twin_live_mb\":{:.1},\"depth_twin_never_written\":{},\"stream_refusals\":{},\"stream_refused_mb\":{:.1}}},\n",
-                "  \"v07_wave3\": {{\"native_f16\":{},\"native_f16_ops\":{},\"remat_moved\":{},\"vec_loads_coalesced\":{}}},\n",
+                "  \"v07_wave3\": {{\"native_f16\":{},\"native_f16_ops\":{},\"remat_moved\":{},\"vec_loads_coalesced\":{},\"rt_blas_compacted\":{},\"rt_blas_saved_mb\":{:.1}}},\n",
                 "  \"stall_breakdown\": {{\"pipeline_wait\":{},\"vram_spill\":{},\"frame_stall\":{}}},\n",
                 "  \"draw_buckets\": {{\"light\":{},\"medium\":{},\"dense\":{},\"extreme\":{}}},\n",
                 "  \"active_config\": {{\"rr_active\":{},\"upscaler\":\"{}\",\"upscaler_scale\":\"{}\",\"frame_gen\":\"{}\",\"resolution\":\"{}\",\"view_heap_limit\":{}}},\n",
@@ -632,6 +636,8 @@ impl SessionState {
             native_f16_converted,
             remat_moved,
             vec_loads_coalesced,
+            rt_blas_compacted,
+            rt_blas_saved_mb,
             self.total_pipeline_waits,
             self.total_vram_spills,
             self.total_frame_stalls,
@@ -986,7 +992,7 @@ mod tests {
         st.push_periodic(&sample, nvml, 48.5);
         let line = format_periodic_line(1_700_000_000_000, &sample, nvml, 48.5);
         assert!(line.contains("\"kind\":\"sample\""));
-        assert!(line.contains("\"build\":\"Larp-Antigravity-0.7.1-g2\""));
+        assert!(line.contains("\"build\":\"Larp-Antigravity-0.7.1-g3\""));
         assert!(line.contains("\"gpu_temp_c\":74"));
         assert!(line.contains("\"gpu_power_w\":95.2"));
         assert!(line.contains("\"io_mb_s\":48.5"));
@@ -1008,6 +1014,8 @@ mod tests {
         assert!(summary.contains("\"native_f16_ops\":"));
         assert!(summary.contains("\"remat_moved\":"));
         assert!(summary.contains("\"vec_loads_coalesced\":"));
+        assert!(summary.contains("\"rt_blas_compacted\":"));
+        assert!(summary.contains("\"rt_blas_saved_mb\":"));
         assert!(summary.contains("\"draw_buckets\": {"));
         assert!(summary.contains("\"medium\":{\"samples\":1,\"avg_fps\":39.50"));
         assert!(summary.contains("\"gpu_bound_pct\":100.0"));
@@ -1032,6 +1040,7 @@ mod tests {
         assert!(summary.contains("\"sendprep_3plus_splits\":"));
         assert!(summary.contains("\"telemetry_ecoqos\":"));
         assert!(summary.contains("\"top_hotspot_pipelines\": [{\"name\":\"deadbeef1234\""));
+        assert!(summary.contains("\"from_blob\":false"));
     }
 
     #[test]

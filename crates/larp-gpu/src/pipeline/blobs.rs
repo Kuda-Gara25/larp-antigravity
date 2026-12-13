@@ -736,12 +736,14 @@ fn pipeline_in<T>(
         WARMING.set((true, true));
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
+    let kind_name = kind;
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
         Found::Blob(blob) => {
             let created = Instant::now();
             let made = {
+                let _sem = acquire_heavy_pso(kind_name);
                 let _call = call("load", name);
                 create(Some(&blob))
             };
@@ -792,6 +794,7 @@ fn pipeline_in<T>(
     };
     let created = Instant::now();
     let pso = {
+        let _sem = acquire_heavy_pso(kind_name);
         let _call = call("make", name);
         create(None)?
     };
@@ -1035,6 +1038,112 @@ pub(crate) fn end() {
     say("the end");
 }
 
+/// Lightweight counting semaphore bounding concurrent heavy (compute/mesh)
+/// D3D12 PSO creations so 8+ workers do not serialize on the driver's internal
+/// compiler lock (`nvwgf2umx.dll`) simultaneously (`LARP_HEAVY_PSO_CONCURRENCY`).
+struct CountingSemaphore {
+    in_flight: Mutex<usize>,
+    ready: std::sync::Condvar,
+}
+
+impl CountingSemaphore {
+    const fn new() -> Self {
+        Self {
+            in_flight: Mutex::new(0),
+            ready: std::sync::Condvar::new(),
+        }
+    }
+
+    fn acquire(&self, limit: usize) -> Option<SemaphoreGuard<'_>> {
+        if limit == 0 {
+            return None;
+        }
+        let mut active = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= limit {
+            active = self.ready.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+        *active += 1;
+        Some(SemaphoreGuard { sem: self })
+    }
+}
+
+struct SemaphoreGuard<'a> {
+    sem: &'a CountingSemaphore,
+}
+
+impl Drop for SemaphoreGuard<'_> {
+    fn drop(&mut self) {
+        let mut active = self.sem.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        self.sem.ready.notify_one();
+    }
+}
+
+static COMPUTE_COMPILE_SEM: CountingSemaphore = CountingSemaphore::new();
+
+fn parse_heavy_pso_concurrency(raw: Option<&str>, logical_cpus: usize, ram_gib: Option<u64>) -> usize {
+    if let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("unlimited") {
+            return 0;
+        }
+        if let Ok(n) = v.parse::<usize>() {
+            return n.min(32);
+        }
+    }
+    if ram_gib.is_some_and(|gb| gb > 16) && logical_cpus > 16 {
+        4
+    } else {
+        3
+    }
+}
+
+fn system_ram_gib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `dwLength` is initialized to the exact struct size.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+    ok.then_some(status.ullTotalPhys >> 30)
+}
+
+fn heavy_pso_concurrency() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
+        let ram = system_ram_gib();
+        let limit = parse_heavy_pso_concurrency(
+            std::env::var("LARP_HEAVY_PSO_CONCURRENCY").ok().as_deref(),
+            logical,
+            ram,
+        );
+        tracing::info!(
+            limit,
+            logical,
+            ram_gib = ?ram,
+            "pipeline blobs: heavy PSO (compute/mesh) concurrency semaphore (LARP_HEAVY_PSO_CONCURRENCY)"
+        );
+        limit
+    })
+}
+
+fn acquire_heavy_pso(kind_name: &str) -> Option<SemaphoreGuard<'static>> {
+    if matches!(kind_name, "compute" | "mesh") {
+        COMPUTE_COMPILE_SEM.acquire(heavy_pso_concurrency())
+    } else {
+        None
+    }
+}
+
+/// Hints the OS to sequentially prefetch the mapped byte ranges of `names`
+/// from `pipelines.lib` before workers begin calling `CreatePipelineState`.
+pub(crate) fn prefetch_names(names: &[&str]) -> usize {
+    store()
+        .and_then(|s| s.pack.as_ref())
+        .map_or(0, |pack| pack.prefetch_names(names))
+}
+
 /// The counts' line, said `at` a save of the list, the end, or the
 /// diagnostics report.
 fn say(at: &str) {
@@ -1085,4 +1194,46 @@ fn say(at: &str) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     say("the diagnostics report");
+}
+
+#[cfg(test)]
+mod heavy_sem_tests {
+    use super::{CountingSemaphore, parse_heavy_pso_concurrency};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    #[test]
+    fn heavy_pso_semaphore_bounds_concurrency_and_honors_env_override() {
+        assert_eq!(parse_heavy_pso_concurrency(None, 16, Some(16)), 3);
+        assert_eq!(parse_heavy_pso_concurrency(None, 24, Some(32)), 4);
+        assert_eq!(parse_heavy_pso_concurrency(Some("0"), 16, Some(16)), 0);
+        assert_eq!(parse_heavy_pso_concurrency(Some("off"), 16, Some(16)), 0);
+        assert_eq!(parse_heavy_pso_concurrency(Some("unlimited"), 16, Some(16)), 0);
+        assert_eq!(parse_heavy_pso_concurrency(Some(" 2 "), 16, Some(16)), 2);
+        assert_eq!(parse_heavy_pso_concurrency(Some("99"), 16, Some(16)), 32);
+
+        let sem = Arc::new(CountingSemaphore::new());
+        assert!(sem.acquire(0).is_none());
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                let sem = sem.clone();
+                let active = active.clone();
+                let peak = peak.clone();
+                s.spawn(move || {
+                    let _guard = sem.acquire(3).expect("permit");
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(15));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        assert!(peak.load(Ordering::SeqCst) <= 3, "semaphore must never exceed 3 concurrent holders");
+        assert!(peak.load(Ordering::SeqCst) >= 2, "semaphore must allow concurrent holders up to limit");
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
 }

@@ -2316,6 +2316,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             C[C_COMPACTED].fetch_add(1, Ordering::Relaxed);
             C[C_COMPACTED_FROM].fetch_add(from.size, Ordering::Relaxed);
             C[C_COMPACTED_TO].fetch_add(n, Ordering::Relaxed);
+            BLAS_COMPACTED.fetch_add(1, Ordering::Relaxed);
+            BLAS_COMPACT_SAVED_BYTES.fetch_add(from.size.saturating_sub(n), Ordering::Relaxed);
         }
         let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
@@ -2690,11 +2692,22 @@ pub(crate) fn build_mode_name() -> &'static str {
     })
 }
 
-/// `LARP_RT_STATIC_FAST_TRACE`: default ON (`1`) in Antigravity v0.5.
-/// When `LARP_RT_BUILD_MODE=default`, splits RT build hints cleanly (PR #2814):
+/// Monotonic session counters for static BLAS compaction telemetry.
+static BLAS_COMPACTED: AtomicU64 = AtomicU64::new(0);
+static BLAS_COMPACT_SAVED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `(rt_blas_compacted, rt_blas_saved_bytes)` for telemetry.
+pub(crate) fn compaction_stats() -> (u64, u64) {
+    (
+        BLAS_COMPACTED.load(Ordering::Relaxed),
+        BLAS_COMPACT_SAVED_BYTES.load(Ordering::Relaxed),
+    )
+}
+
+/// `LARP_RT_STATIC_FAST_TRACE`: default ON (`1`) in Antigravity v0.5+.
+/// When `LARP_RT_BUILD_MODE=default`, splits RT build hints cleanly:
 /// - Static non-updateable BLASes -> `PREFER_FAST_TRACE` (best ray traversal on RTX Ada)
-/// - Dynamic TLASes & updateable/refittable BLASes -> `PREFER_FAST_BUILD`
-///   (cuts per-frame GPU build/refit time across ~25 BVH ops/frame on dense foliage).
+/// - Dynamic/updateable BLASes -> `PREFER_FAST_BUILD`
 pub(crate) fn static_fast_trace_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -2705,7 +2718,32 @@ pub(crate) fn static_fast_trace_enabled() -> bool {
     })
 }
 
-fn tuned_build_flags_for(top: bool, flags: u32, mode: &str, static_fast_trace: bool) -> u32 {
+fn parse_tlas_fast_trace(raw: Option<&str>) -> bool {
+    !raw.map(str::trim).is_some_and(|v| {
+        v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
+    })
+}
+
+/// `LARP_RT_TLAS_FAST_TRACE`: default ON (`1`) in Gelombang 3 (NVIDIA RTX Best Practices).
+/// Uses `PREFER_FAST_TRACE` on full TLAS rebuilds (`top && PERFORM_UPDATE == 0`) for higher
+/// ray-traversal throughput in dense/extreme scenes while keeping `PREFER_FAST_BUILD` on
+/// dynamic/updateable BLASes and incremental TLAS updates.
+pub(crate) fn tlas_fast_trace_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_tlas_fast_trace(std::env::var("LARP_RT_TLAS_FAST_TRACE").ok().as_deref());
+        tracing::info!(enabled = on, "ray tracing: TLAS PREFER_FAST_TRACE (LARP_RT_TLAS_FAST_TRACE)");
+        on
+    })
+}
+
+fn tuned_build_flags_for(
+    top: bool,
+    flags: u32,
+    mode: &str,
+    static_fast_trace: bool,
+    tlas_fast_trace: bool,
+) -> u32 {
     const PREFER_FAST_TRACE: u32 =
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
     const PREFER_FAST_BUILD: u32 =
@@ -2717,19 +2755,40 @@ fn tuned_build_flags_for(top: bool, flags: u32, mode: &str, static_fast_trace: b
     match mode {
         "fast_trace" => (flags & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE,
         "fast_build" => (flags & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD,
-        _ if static_fast_trace => {
-            if !top && (flags & (ALLOW_UPDATE | PERFORM_UPDATE)) == 0 {
-                (flags & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE
-            } else {
+        _ => {
+            if !top {
+                if static_fast_trace {
+                    if (flags & (ALLOW_UPDATE | PERFORM_UPDATE)) == 0 {
+                        (flags & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE
+                    } else {
+                        (flags & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD
+                    }
+                } else {
+                    flags
+                }
+            } else if tlas_fast_trace {
+                if (flags & PERFORM_UPDATE) == 0 {
+                    (flags & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE
+                } else {
+                    (flags & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD
+                }
+            } else if static_fast_trace {
                 (flags & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD
+            } else {
+                flags
             }
         }
-        _ => flags,
     }
 }
 
 fn tuned_build_flags(top: bool, flags: u32) -> u32 {
-    tuned_build_flags_for(top, flags, build_mode_name(), static_fast_trace_enabled())
+    tuned_build_flags_for(
+        top,
+        flags,
+        build_mode_name(),
+        static_fast_trace_enabled(),
+        tlas_fast_trace_enabled(),
+    )
 }
 
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
@@ -5398,6 +5457,7 @@ mod live_parts_tests {
         use super::{
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION,
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE,
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE,
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD,
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
         };
@@ -5407,25 +5467,49 @@ mod live_parts_tests {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
         const ALLOW_UPDATE: u32 =
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+        const PERFORM_UPDATE: u32 =
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
         const ALLOW_COMPACT: u32 =
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
 
+        assert!(super::parse_tlas_fast_trace(None));
+        assert!(super::parse_tlas_fast_trace(Some("1")));
+        assert!(!super::parse_tlas_fast_trace(Some("0")));
+        assert!(!super::parse_tlas_fast_trace(Some("off")));
+        assert!(!super::parse_tlas_fast_trace(Some("FALSE")));
+
         // Static BLAS with FAST_BUILD + ALLOW_COMPACT -> switches to FAST_TRACE, preserves ALLOW_COMPACT.
-        let static_blas = super::tuned_build_flags_for(false, FAST_BUILD | ALLOW_COMPACT, "default", true);
+        let static_blas = super::tuned_build_flags_for(false, FAST_BUILD | ALLOW_COMPACT, "default", true, true);
         assert_eq!(static_blas, FAST_TRACE | ALLOW_COMPACT);
 
-        // Dynamic/updateable BLAS with FAST_TRACE -> switches to FAST_BUILD, preserves ALLOW_UPDATE (PR #2814).
-        let dyn_blas = super::tuned_build_flags_for(false, FAST_TRACE | ALLOW_UPDATE, "default", true);
+        // Dynamic/updateable BLAS with FAST_TRACE -> switches to FAST_BUILD, preserves ALLOW_UPDATE.
+        let dyn_blas = super::tuned_build_flags_for(false, FAST_TRACE | ALLOW_UPDATE, "default", true, true);
         assert_eq!(dyn_blas, FAST_BUILD | ALLOW_UPDATE);
 
-        // Top-level TLAS with FAST_TRACE -> switches to FAST_BUILD (PR #2814).
-        let tlas = super::tuned_build_flags_for(true, FAST_TRACE, "default", true);
-        assert_eq!(tlas, FAST_BUILD);
+        // Gelombang 3: TLAS full rebuild with tlas_fast_trace=true -> upgrades to PREFER_FAST_TRACE.
+        let tlas_rebuild = super::tuned_build_flags_for(true, FAST_BUILD, "default", true, true);
+        assert_eq!(tlas_rebuild, FAST_TRACE);
+        let tlas_allow_upd_rebuild =
+            super::tuned_build_flags_for(true, FAST_BUILD | ALLOW_UPDATE, "default", true, true);
+        assert_eq!(tlas_allow_upd_rebuild, FAST_TRACE | ALLOW_UPDATE);
 
-        // Disabled -> leaves title flags untouched.
-        let disabled = super::tuned_build_flags_for(false, FAST_BUILD | ALLOW_COMPACT, "default", false);
+        // TLAS incremental update (PERFORM_UPDATE) stays PREFER_FAST_BUILD.
+        let tlas_update =
+            super::tuned_build_flags_for(true, FAST_TRACE | ALLOW_UPDATE | PERFORM_UPDATE, "default", true, true);
+        assert_eq!(tlas_update, FAST_BUILD | ALLOW_UPDATE | PERFORM_UPDATE);
+
+        // Rollback LARP_RT_TLAS_FAST_TRACE=0 -> TLAS reverts to PREFER_FAST_BUILD when static_fast_trace=true.
+        let tlas_rollback = super::tuned_build_flags_for(true, FAST_TRACE, "default", true, false);
+        assert_eq!(tlas_rollback, FAST_BUILD);
+
+        // Both disabled -> leaves title flags untouched.
+        let disabled = super::tuned_build_flags_for(false, FAST_BUILD | ALLOW_COMPACT, "default", false, false);
         assert_eq!(disabled, FAST_BUILD | ALLOW_COMPACT);
-        assert_eq!(super::tuned_build_flags_for(true, FAST_TRACE, "default", false), FAST_TRACE);
+        assert_eq!(super::tuned_build_flags_for(true, FAST_TRACE, "default", false, false), FAST_TRACE);
+
+        // Explicit global mode overrides still win.
+        assert_eq!(super::tuned_build_flags_for(true, FAST_BUILD, "fast_trace", false, false), FAST_TRACE);
+        assert_eq!(super::tuned_build_flags_for(false, FAST_TRACE, "fast_build", true, true), FAST_BUILD);
     }
 
     #[test]

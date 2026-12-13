@@ -26,6 +26,7 @@ pub(crate) struct CapabilityReport {
     pub(crate) vram_governor_enabled: bool,
     pub(crate) rt_build_mode: &'static str,
     pub(crate) rt_static_fast_trace: bool,
+    pub(crate) rt_tlas_fast_trace: bool,
     pub(crate) native_16bit_ops: bool,
 }
 
@@ -152,6 +153,7 @@ pub(crate) fn probe(device: &ID3D12Device) -> &'static CapabilityReport {
             vram_governor_enabled: crate::cardmem::vram_governor_enabled(),
             rt_build_mode: crate::rt::build_mode_name(),
             rt_static_fast_trace: crate::rt::static_fast_trace_enabled(),
+            rt_tlas_fast_trace: crate::rt::tlas_fast_trace_enabled(),
             native_16bit_ops: o4_ok && o4.Native16BitShaderOpsSupported.as_bool(),
         };
 
@@ -170,6 +172,7 @@ pub(crate) fn probe(device: &ID3D12Device) -> &'static CapabilityReport {
             vram_governor = report.vram_governor_enabled,
             rt_build_mode = report.rt_build_mode,
             rt_static_fast_trace = report.rt_static_fast_trace,
+            rt_tlas_fast_trace = report.rt_tlas_fast_trace,
             native_16bit_ops = report.native_16bit_ops,
             "antigravity v0.7 capabilities"
         );

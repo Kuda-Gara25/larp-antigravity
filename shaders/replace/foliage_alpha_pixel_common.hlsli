@@ -6,7 +6,14 @@
 #error "Define FOLIAGE_OFFSET_A and FOLIAGE_OFFSET_B before including"
 #endif
 
+#ifdef LARP_QUAD_MASK
+#ifndef LARP_QUAD_MASK_UD_DWORD
+#define LARP_QUAD_MASK_UD_DWORD 17u
+#endif
+cbuffer UserData : register(b0, space0) { uint4 ud[5]; };
+#else
 cbuffer UserData : register(b0, space0) { uint4 ud[4]; };
+#endif
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
 
@@ -37,6 +44,15 @@ struct PSOutput {
 PSOutput main(PSInput inp)
 {
     PSOutput outp = (PSOutput)0;
+#ifdef LARP_QUAD_MASK
+    {
+        uint qx = ((uint)inp.sv_pos.x) & 1u;
+        uint qy = ((uint)inp.sv_pos.y) & 1u;
+        uint qbit = qx | (qy << 1u);
+        uint qmask = ud[LARP_QUAD_MASK_UD_DWORD / 4u][LARP_QUAD_MASK_UD_DWORD % 4u];
+        if (((qmask >> qbit) & 1u) == 0u) discard;
+    }
+#endif
     bool v20 = false;
     bool v32 = false;
     bool v47 = false;
