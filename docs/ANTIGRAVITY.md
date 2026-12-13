@@ -91,7 +91,7 @@
   git checkout v0.5
   ```
 
-### `v0.6` (Branch: `antigravity-v0.6` & `main`, Tag: `v0.6.0`)
+### `v0.6` (Branch: `antigravity-v0.6`, Tag: `v0.6.0`)
 - **Base Commit:** Built cleanly atop `v0.5` (`24a37e5`) across three measured engineering waves plus a 2× shader-compile accelerator (**`Cache: FULL 1×`** when upgrading from `v0.5`, triggering one automatic cache rebuild; **`Cache: NONE`** from `v0.6-rc3`).
 - **Wave 1 — 8 GB Memory & Barrier Foundation:**
   - **Adaptive Sparse-Tile Eviction & Anti-Thrashing (`sparse.rs`, `cardmem.rs`, `LARP_ADAPTIVE_EVICT=1`):** Scales idle tile eviction thresholds (`2.0s / 1.0s / 0.75s / 0.50s`) and batch caps (`64` / `128`) dynamically from the VRAM Governor tier with hysteresis protection (`3.0s` normal, `1.0s` emergency) to eliminate tile thrashing and VRAM spillover stutters (`0` `vram_spill` events).
@@ -115,6 +115,44 @@
   git checkout v0.6.0
   ```
 
+### `v0.7` (Branch: `antigravity-v0.7` & `main`, Tag: `v0.7.0` / `v0.7`)
+- **Base Commit:** Built cleanly atop `v0.6.0` (`f0d58ce`) across **3 Core Phases (Fase 1–3)** and **3 Post-Audit Hardening & Performance Waves (Gelombang 1–3)** (**`Cache: FULL 1×`** only when upgrading from `v0.6.0` due to `v0.7` shader IR passes and `.pixel.quad` folder identity; **`Cache: ZERO REBUILD`** across internal `v0.7` updates):
+- **Core Phase 1 — Runtime Scheduler, Nsight Guard, Depth UAV Lazy Backing & Preset (`d726247`, `9937c73`):**
+  - **Hybrid-CPU Thread Placement (`placement.rs`):** Automatic `fast_soft` P-Core / L3-cache affinity for command-preparation, placement, and worker threads on Intel hybrid CPUs (e.g. i7-12650H).
+  - **Multi-Group `sendprep` Overlap (`sendprep.rs`):** Splits command recording dynamically across worker groups for parallel CPU preparation.
+  - **Nsight Lazy-Capture Guard (`nsight.rs`, `manifest.rs`):** Avoids forced shader/pipeline recompilation overhead when GPU profiler hooks are inactive.
+  - **Lazy Depth Twin / UAV Backing (`resource.rs`) & Split RT Diagnostics (`rt.rs`):** Defers shadow/depth twin allocation until written by a UAV (`depth_twin_eligible/materialized/live_mb/never_written`) and expands RT fast-trace/compaction telemetry.
+  - **Ultra-Smooth Preset:** Added `docs/presets/rtx4060-8gb-ultrasmooth-settings.ini` (`--card-budget 6600`, `--stream-budget 2950`).
+- **Core Phase 2 — Foliage Alpha Early Quad-Kill (`22dd531`, `7bcd904`):**
+  - **`6539386abadf88c7.pixel.hlsl` & `64ea0f3428db6a24.pixel.hlsl` + `foliage_alpha_pixel_common.hlsli`:** Profile-guided early quad-kill via SM 6.0 `QuadReadLaneAt` and BAB load optimization cutting heavy foliage fragment work, accompanied by `v07_wave2`, `draw_buckets`, `stall_breakdown`, `active_config`, and `native_16bit_ops` telemetry.
+- **Core Phase 3 — Compiler IR Optimizations (`40f623d`, `d67e743`):**
+  - **Native `f16` Narrowing (`#3299`, `lower.rs`, `shader.rs`):** Lowers eligible 16-bit half-precision operations cleanly to native DXIL `f16` instructions when supported (`capabilities.native_16bit_ops = true`), keeping 65520 overflow-tie guards and dead half-SFI0 cleanup intact.
+  - **Bounded Rematerialization & Vectorized `rawBufferLoad` (`opt.rs`, `lower.rs`):** Reduces live register pressure and coalesces adjacent scalar raw buffer loads into vectorized loads (`vec_loads_coalesced`, `remat_moved`).
+- **Wave 1 — 8 GB VRAM Fragmentation, ReBAR Budget, Sparse Backoff & Pager Floor (`1a87d13`, `4248727`):**
+  - **32 MiB `texheap` + `D3D12MA MIN_MEMORY` (`texheap.rs`, `d3d12ma/shim.cpp`, `heaps.rs`):** Shrinks texture heap granularity and enables D3D12MA minimal-memory placement strategy to reduce VRAM fragmentation.
+  - **64 MiB Sparse Heaps & Tier ≥ 2 Immediate Empty Release (`sparse.rs`):** Adds 4-queue S3-FIFO sparse-tile backoff (`2s / 2s / 1.5s / 1.0s`) and immediate release of empty heaps under Tier ≥ 2 pressure (`sparse_thrash_saved`).
+  - **Progressive Kept-Mip Cap (`mips.rs`) & ReBAR `GPU_UPLOAD` Guard (`staging.rs`):** Progressively scales kept-mip caps (`256 → 128 → 32 → 0 MiB` by governor tier) and gates `GPU_UPLOAD` promotion on real target headroom + `64 MiB` cap.
+  - **Pager Small-Category Floor (`pager.rs`):** Protects `<= 32 MiB` streaming categories and uses lock-free yield backoff against streaming thrash.
+- **Wave 2 — `CopyMemo`, `LayoutCache`, Empty Views & Log Hygiene (`8fe4ca4`):**
+  - **4-Way Range-Aware `CopyMemo` & 2-Way `LayoutCache` (`descriptor/host.rs`, `tablefill.rs`):** Tracks byte ranges in `CopyMemo` (`copy_memo_range_saved`) and boosts `LayoutCache` hit rate (`93.85%+`), cutting dense-city `cpu_prep_ms` by ~15.5%.
+  - **Stageable Empty Buffer Views (`descriptor/host.rs`, `descriptor/stage.rs`):** Stages `count == 0` raw/structured/typed buffer views as GBV-legal null views once instead of repeating `REFUSED_VIEWS` every draw — reducing `null_view_hits` to **`0`** (`68,924` staged).
+  - **3/4-Group `sendprep` (`host/sendprep.rs`), `queues.rs` Refinement & `kernel.rs` Log Hygiene:** Cleans redundant hot-path warnings and scales `sendprep` groups (`sendprep_3plus_splits`).
+- **Wave 3 — Tiered Prewarm, Quad-Mask Foliage, TLAS `FAST_TRACE` & Audit Carbon #3 Fixes (`50bd393`, `7245321`):**
+  - **Two-Tier Prewarm (`pipeline/make.rs`, `pipeline/blobs.rs`, `pipeline/pack.rs`, `pipeline/manifest.rs`):** Tier 0 prioritizes `drawn-first` + compute + quad pipelines under menu hold (~56 s hold completion), while Tier 1 prewarms undrawn pipelines at EcoQoS priority in background — **serialized strictly under `QUEUE.lock()` via `claim_tier1_unqueued`** to prevent any concurrent double-compile race (`BLOCKER-1` Audit Carbon fix). Paired with `128 MiB` bounded sequential `Pack::read_many_sorted` prefetch (`99.53%` hit rate) and bounded `1,500 ms` `manifest::save()`.
+  - **`.pixel.quad` Replacement Variants (`apps/larp/build.rs`, `shader_replace.rs`, foliage HLSL):** Generates `1M` + `heap-2097152` `.pixel.quad.dxil` / `.slot` pairs compiled with `-DLARP_QUAD_MASK=1` (verified SM 6.0 `QuadReadLaneAt` helper-lane safe, `USER_QUAD_MASK` dword `17` ABI checked at load, `missing_wide_variants()` checks `.quad` wide pairs).
+  - **Conditional TLAS `PREFER_FAST_TRACE` & Capabilities (`rt.rs`, `capabilities.rs`):** Enables `LARP_RT_TLAS_FAST_TRACE=1` (`rt_tlas_fast_trace = true`), reports `rt_blas_compacted` + `rt_blas_saved_mb`, and logs `SER` / `GPUUploadHeap` capabilities.
+  - **Typed Null Buffer SRV Format-Support Guard (`descriptor/host.rs`):** Validates `D3D12_FEATURE_FORMAT_SUPPORT` (`D3D12_FORMAT_SUPPORT1_BUFFER`, cached `[AtomicU8; 256]`) before calling `CreateShaderResourceView` on `count == 0` typed buffer views.
+- **Verified Live Playtest Benchmark (93.82 min continuous play on RTX 4060 Laptop 8 GB / i7-12650H, `--stream-budget 2950`, `0` crashes, `0` `vram_spill`):**
+  - **Stability & Coverage:** `143,063` frames, **`0` crash**, **`0` `vram_spill`**, **`0` `null_view_hits`** (`68,924` empty views staged), **`90` shader replacements applied / `0` refused**.
+  - **FPS & Frame-Time Consistency:** Session `avg_fps = 23.49 FPS` (`+2.9%` vs `v0.7` Wave 2's `22.84 FPS` over 54 min), `p01_low = 6.32 FPS`, `> 200 ms` heavy hitches only **`67` frames (`0.047%`)**, pipeline menu hold completed in `~56.3 s` with **`0.1` total dropped pipelines**.
+  - **VRAM Pressure Relief (`--stream-budget 2950`):** Gameplay Tier 3 VRAM pressure dropped from **`53.1% → 10.4%`** (`0.0%` for the entire first 60 minutes), `peak_vram_mb = 6,443 MB` (ended in `Tier 2`), and `107,709` BLAS compactions saved **`7,059.8 MB`**.
+  - **Unit & Hardware Tests:** `474 passed / 0 failed` (`larp-gpu` offline lib), `depth_twin` `1/1`, RTX 4060 hardware suite `6/6`, `--release` `0` warnings, dual dry-run bind (`LARP_RR=0/1`) `usable=88 / refused=0 / 0 missing`.
+- **Telemetry:** `Larp-Antigravity-0.7.0` (adds `"v07_wave1"`, `"v07_wave2"`, `"v07_wave3"`, `"draw_buckets"`, `"stall_breakdown"`, `"active_config"`, and expanded `"capabilities"` JSON blocks).
+- **Checkout / Rollback:**
+  ```bash
+  git checkout v0.7.0
+  ```
+
 ## Zero-Overhead Telemetry Module
 Located in `crates/larp-gpu/src/telemetry.rs`, this module provides structured runtime diagnostics without impacting frame rendering:
 
@@ -130,7 +168,7 @@ Located in `crates/larp-gpu/src/telemetry.rs`, this module provides structured r
 
 ```bash
 # 1. Switch to the desired version
-git checkout v0.6.0 # or: git checkout v0.5 / v0.4 / v0.3 / v0.2 / v0.1
+git checkout v0.7.0 # or: git checkout v0.6.0 / v0.5 / v0.4 / v0.3 / v0.2 / v0.1
 
 # 2. Run telemetry & shader unit tests
 cargo test -p larp-gpu --lib telemetry
