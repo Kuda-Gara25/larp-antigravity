@@ -175,15 +175,44 @@ function Stop-AmericasLauncherIfRunning {
 function Write-Utf8NoBomJson {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)]$Object
+        [Parameter(Mandatory = $true)]$Object,
+        [switch]$AsArray
     )
     $parent = Split-Path -Parent $Path
     if ($parent -and -not (Test-Path $parent)) {
         New-Item -ItemType Directory -Force -Path $parent | Out-Null
     }
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    $json = $Object | ConvertTo-Json -Depth 15
+    if ($AsArray) {
+        $arr = New-Object System.Collections.Generic.List[object]
+        foreach ($item in $Object) {
+            $arr.Add($item)
+        }
+        $json = ConvertTo-Json -InputObject @($arr.ToArray()) -Depth 15
+    } else {
+        $json = ConvertTo-Json -InputObject $Object -Depth 15
+    }
     [System.IO.File]::WriteAllText($Path, $json, $utf8NoBom)
+}
+
+function Expand-RunnerList {
+    param($ParsedJson)
+    $flat = New-Object System.Collections.Generic.List[object]
+    $flatten = {
+        param($Node)
+        if ($null -eq $Node) { return }
+        if ($Node -is [System.Array] -or ($Node -is [System.Collections.IEnumerable] -and -not ($Node -is [string]) -and -not ($Node -is [System.Collections.IDictionary]))) {
+            foreach ($child in $Node) {
+                & $flatten $child
+            }
+            return
+        }
+        if ($Node.PSObject.Properties['id'] -and -not [string]::IsNullOrWhiteSpace([string]$Node.id)) {
+            $flat.Add($Node)
+        }
+    }
+    & $flatten $ParsedJson
+    return ,$flat.ToArray()
 }
 
 function Copy-LarpRuntimeSafe {
@@ -377,26 +406,73 @@ $installRoot = Join-Path $AppDataLauncherDir 'sources\larp-antigravity'
 Write-Host "[4/5] Memasang runtime ke: $installRoot (save & cache aman)..."
 Copy-LarpRuntimeSafe -Src $resolvedSrc -Dst $installRoot
 
-# 1. Perbarui <AmericasLauncher>\Data\runners.json
+# 1. Perbarui <AmericasLauncher>\Data\runners.json (aman terhadap perilaku array PowerShell 5.1)
 $runnersPath = Join-Path $launcherDir 'Data\runners.json'
+$runnersLastBak = "$runnersPath.bak-last"
 if (-not (Test-Path (Join-Path $launcherDir 'Data'))) {
     New-Item -ItemType Directory -Force -Path (Join-Path $launcherDir 'Data') | Out-Null
 }
+$existingRunners = @()
 if (Test-Path $runnersPath) {
-    Copy-Item -LiteralPath $runnersPath -Destination "$runnersPath.bak-v07" -Force
-    $existingRunners = @(Get-Content -LiteralPath $runnersPath -Raw -Encoding UTF8 | ConvertFrom-Json)
-} else {
-    $existingRunners = @()
+    if (-not (Test-Path "$runnersPath.bak-v07")) {
+        Copy-Item -LiteralPath $runnersPath -Destination "$runnersPath.bak-v07" -Force
+    }
+    Copy-Item -LiteralPath $runnersPath -Destination $runnersLastBak -Force
+    $rawParsedRunners = Get-Content -LiteralPath $runnersPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $existingRunners = Expand-RunnerList -ParsedJson $rawParsedRunners
 }
-$filteredRunners = @($existingRunners | Where-Object { $_.id -ne 'larp-antigravity' -and $_.id -ne 'larp-antigravity-v06' })
+
+$preservedIds = New-Object System.Collections.Generic.List[string]
+$updatedRunners = New-Object System.Collections.Generic.List[object]
+foreach ($runner in $existingRunners) {
+    $rid = [string]$runner.id
+    if ($rid -ne 'larp-antigravity' -and $rid -ne 'larp-antigravity-v06') {
+        $updatedRunners.Add($runner)
+        $preservedIds.Add($rid)
+    }
+}
 $newEntry = New-AntigravityRunnerEntry -InstallRoot $installRoot
-$updatedRunners = $filteredRunners + @($newEntry)
-Write-Utf8NoBomJson -Path $runnersPath -Object $updatedRunners
+$updatedRunners.Add($newEntry)
+
+Write-Utf8NoBomJson -Path $runnersPath -Object $updatedRunners.ToArray() -AsArray
+
+# Verifikasi pasca-tulis: pastikan JSON array datar, bebas nested-array, dan semua runner lama utuh
+try {
+    $verifyParsed = Get-Content -LiteralPath $runnersPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if (-not ($verifyParsed -is [System.Array])) {
+        throw 'runners.json tidak berbentuk JSON array.'
+    }
+    $verifyIds = New-Object System.Collections.Generic.List[string]
+    foreach ($v in $verifyParsed) {
+        if ($v -is [System.Array] -or -not ($v.PSObject.Properties['id']) -or [string]::IsNullOrWhiteSpace([string]$v.id)) {
+            throw 'Terdeteksi elemen korup atau nested-array pada runners.json.'
+        }
+        $verifyIds.Add([string]$v.id)
+    }
+    foreach ($pidCheck in $preservedIds) {
+        if (-not $verifyIds.Contains($pidCheck)) {
+            throw "Runner lama '$pidCheck' hilang setelah penulisan runners.json."
+        }
+    }
+    if (-not $verifyIds.Contains('larp-antigravity')) {
+        throw "Runner 'larp-antigravity' tidak ditemukan setelah penulisan runners.json."
+    }
+    if (Test-Path $runnersLastBak) {
+        Remove-Item -LiteralPath $runnersLastBak -Force -ErrorAction SilentlyContinue
+    }
+} catch {
+    if (Test-Path $runnersLastBak) {
+        Copy-Item -LiteralPath $runnersLastBak -Destination $runnersPath -Force
+    }
+    throw "Verifikasi runners.json gagal (dikembalikan otomatis dari backup): $($_.Exception.Message)"
+}
 
 # 2. Perbarui %LOCALAPPDATA%\AmericasLauncher\config.json
 $cfgPath = Join-Path $AppDataLauncherDir 'config.json'
 if (Test-Path $cfgPath) {
-    Copy-Item -LiteralPath $cfgPath -Destination "$cfgPath.bak-v07" -Force
+    if (-not (Test-Path "$cfgPath.bak-v07")) {
+        Copy-Item -LiteralPath $cfgPath -Destination "$cfgPath.bak-v07" -Force
+    }
     $cfg = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
 } else {
     $cfg = [pscustomobject]@{}
