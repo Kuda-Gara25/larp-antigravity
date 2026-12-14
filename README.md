@@ -46,9 +46,14 @@ Both the **untouched original `larp` release (`1c2a608`)** and our **Community E
 
 ---
 
-## 5-Step Quick Start
+## 1-Click AmericasLauncher Setup & 5-Step Quick Start
 
-> **Easiest:** Download the **FULL** zip from [**Releases**](https://github.com/gamingwithhomie/larp/releases/latest) (e.g. `larp-v1.1.11-windows-nvidia-FULL.zip`, or `-linux-proton-FULL.zip`; AMD Radeon users use the latest **`-amd`** pre-release such as `v1.1.11-amd`) — it is the complete ready-to-run `Larp\` folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). No separate base/CNF package needed. Extract it, run `configure.cmd` once (point it at your own game folder), then `series-x.cmd` / `series-s.cmd`. The smaller **UPDATE** zip (`~15.7 MB`) is only for people who already have a working `Larp\` folder (it replaces `bin\larp.exe` and keeps saves, settings, and shader cache intact).
+> **Easiest for AmericasLauncher Users (1-Click, No JSON / Rust Needed):**
+> 1. Download **`Install-AmericasLauncher.cmd`** directly from [**Releases (v0.7)**](https://github.com/mahmudintaginting2024/larp-antigravity/releases/latest) *(or extract `larp-antigravity-v0.7-win64-FULL.zip` and double-click `Install-AmericasLauncher.cmd` inside it)*.
+> 2. It automatically downloads/verifies the package (when run standalone), detects your **AmericasLauncher** folder and **NVIDIA / AMD GPU**, installs the prebuilt binaries into `%LOCALAPPDATA%\AmericasLauncher\sources\larp-antigravity` (preserving existing saves & cache), and configures **`Larp - Antigravity (v0.7)`** in `Data\runners.json` + `config.json`.
+> 3. Open **AmericasLauncher** and click **Launch**!
+
+> **Standalone Package (Without AmericasLauncher):** Download **`larp-antigravity-v0.7-win64-FULL.zip`** from [**Releases**](https://github.com/mahmudintaginting2024/larp-antigravity/releases/latest) — it is the complete ready-to-run `Larp\` folder (`Install-AmericasLauncher.cmd`, `configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). Extract it, run `configure.cmd` once (point it at your own game folder), then launch **`series-s.cmd`** / **`series-x.cmd`** *(never double-click `bin\larp.exe` directly)*. The smaller **UPDATE** zip is for upgrading an existing `Larp\` folder without touching saves or cache.
 
 1. **Extract the FULL release zip** (or, if updating, extract the UPDATE zip over your existing `Larp\` folder).
 2. **Run `configure.cmd`** and select your unpacked game folder (containing `game_scarlett_master.exe` and `.rpf` files).
