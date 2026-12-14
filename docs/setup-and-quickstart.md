@@ -1,4 +1,4 @@
-# Setup, Quick Start & Save Migration Guide
+﻿# Setup, Quick Start & Save Migration Guide
 
 > **Important:** This repository contains **only** the open-source `larp.exe` compatibility layer (`GPL-3.0-or-later`). It contains **no** game files, assets, or proprietary SDK DLLs.
 
@@ -126,7 +126,7 @@ Saves are **100% compatible** across Darner, VIctory, FoxHound, and Larp because
 
 ### Option A — 1-Click Helper (Adds Runner to Your Existing AmericasLauncher, No JSON / Rust Required)
 1. Close **AmericasLauncher**.
-2. Download **`Add-to-AmericasLauncher.cmd`** directly from [**Releases**](https://github.com/mahmudintaginting2024/larp-antigravity/releases/latest) *(or extract `larp-antigravity-v0.7-win64-FULL.zip` and double-click **`Add-to-AmericasLauncher.cmd`** inside the extracted folder)*.
+2. Download **`Add-to-AmericasLauncher.cmd`** directly from [**Releases**](https://github.com/Kuda-Gara25/larp-antigravity/releases/latest) *(or extract `larp-antigravity-v0.7-win64-FULL.zip` and double-click **`Add-to-AmericasLauncher.cmd`** inside the extracted folder)*.
 3. The helper detects your existing AmericasLauncher folder and GPU vendor (**NVIDIA** or **AMD**), copies prebuilt runtime files into `%LOCALAPPDATA%\AmericasLauncher\sources\larp-antigravity` (preserving existing saves & shader cache), and adds **`Larp - Antigravity (v0.7)`** to `Data\runners.json` and `config.json`.
 4. Reopen **AmericasLauncher**, select **`Larp - Antigravity (v0.7)`**, and click **Launch**.
 
