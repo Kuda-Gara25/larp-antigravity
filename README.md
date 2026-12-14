@@ -46,14 +46,14 @@ Both the **untouched original `larp` release (`1c2a608`)** and our **Community E
 
 ---
 
-## 1-Click AmericasLauncher Setup & 5-Step Quick Start
+## Add to AmericasLauncher (1-Click) & 5-Step Quick Start
 
-> **Easiest for AmericasLauncher Users (1-Click, No JSON / Rust Needed):**
-> 1. Download **`Install-AmericasLauncher.cmd`** directly from [**Releases (v0.7)**](https://github.com/mahmudintaginting2024/larp-antigravity/releases/latest) *(or extract `larp-antigravity-v0.7-win64-FULL.zip` and double-click `Install-AmericasLauncher.cmd` inside it)*.
-> 2. It automatically downloads/verifies the package (when run standalone), detects your **AmericasLauncher** folder and **NVIDIA / AMD GPU**, installs the prebuilt binaries into `%LOCALAPPDATA%\AmericasLauncher\sources\larp-antigravity` (preserving existing saves & cache), and configures **`Larp - Antigravity (v0.7)`** in `Data\runners.json` + `config.json`.
-> 3. Open **AmericasLauncher** and click **Launch**!
+> **Easiest for Existing AmericasLauncher Users (1-Click, No JSON / Rust Needed):**
+> 1. Download **`Add-to-AmericasLauncher.cmd`** directly from [**Releases (v0.7)**](https://github.com/mahmudintaginting2024/larp-antigravity/releases/latest) *(or extract `larp-antigravity-v0.7-win64-FULL.zip` and double-click `Add-to-AmericasLauncher.cmd` inside it)*.
+> 2. It does **not** install AmericasLauncher itself — it detects your **existing AmericasLauncher** folder and **NVIDIA / AMD GPU**, copies prebuilt binaries into `%LOCALAPPDATA%\AmericasLauncher\sources\larp-antigravity` (preserving existing saves & cache), and registers **`Larp - Antigravity (v0.7)`** in `Data\runners.json` + `config.json`.
+> 3. Open **AmericasLauncher**, select **`Larp - Antigravity (v0.7)`**, and click **Launch**!
 
-> **Standalone Package (Without AmericasLauncher):** Download **`larp-antigravity-v0.7-win64-FULL.zip`** from [**Releases**](https://github.com/mahmudintaginting2024/larp-antigravity/releases/latest) — it is the complete ready-to-run `Larp\` folder (`Install-AmericasLauncher.cmd`, `configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). Extract it, run `configure.cmd` once (point it at your own game folder), then launch **`series-s.cmd`** / **`series-x.cmd`** *(never double-click `bin\larp.exe` directly)*. The smaller **UPDATE** zip is for upgrading an existing `Larp\` folder without touching saves or cache.
+> **Standalone Package (Without AmericasLauncher):** Download **`larp-antigravity-v0.7-win64-FULL.zip`** from [**Releases**](https://github.com/mahmudintaginting2024/larp-antigravity/releases/latest) — it is the complete ready-to-run `Larp\` folder (`Add-to-AmericasLauncher.cmd`, `configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). Extract it, run `configure.cmd` once (point it at your own game folder), then launch **`series-s.cmd`** / **`series-x.cmd`** *(never double-click `bin\larp.exe` directly)*. The smaller **UPDATE** zip is for upgrading an existing `Larp\` folder without touching saves or cache.
 
 1. **Extract the FULL release zip** (or, if updating, extract the UPDATE zip over your existing `Larp\` folder).
 2. **Run `configure.cmd`** and select your unpacked game folder (containing `game_scarlett_master.exe` and `.rpf` files).

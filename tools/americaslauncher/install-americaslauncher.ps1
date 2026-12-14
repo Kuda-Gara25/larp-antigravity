@@ -1,7 +1,7 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-    1-Click Installer untuk Larp - Antigravity v0.7 ke AmericasLauncher (NVIDIA & AMD).
+    1-Click Helper untuk memasukkan Larp - Antigravity v0.7 ke AmericasLauncher Anda (NVIDIA & AMD).
 .DESCRIPTION
     Menginstal paket runtime prebuilt `larp-antigravity` ke `%LOCALAPPDATA%\AmericasLauncher\sources\larp-antigravity`
     tanpa menghapus save game (`data\`) maupun shader cache (`cache\`), mendeteksi GPU (NVIDIA / AMD),
@@ -140,7 +140,7 @@ function Find-AmericasLauncherDir {
         throw "Folder yang dipilih ($picked) tidak memiliki AmericasLauncher.exe atau Data\runners.json."
     }
 
-    throw 'Instalasi dibatalkan oleh pengguna.'
+    throw 'Penambahan runner dibatalkan oleh pengguna.'
 }
 
 function Detect-GpuVendor {
@@ -358,7 +358,7 @@ function New-AntigravityRunnerEntry {
 }
 
 Write-Host '==========================================================' -ForegroundColor Cyan
-Write-Host '  Larp - Antigravity v0.7 -> AmericasLauncher Installer' -ForegroundColor Cyan
+Write-Host '  Tambahkan Larp - Antigravity v0.7 ke AmericasLauncher' -ForegroundColor Cyan
 Write-Host '==========================================================' -ForegroundColor Cyan
 Write-Host ''
 

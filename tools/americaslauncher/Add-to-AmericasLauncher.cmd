@@ -1,6 +1,6 @@
 @echo off
 setlocal
-title Larp - Antigravity v0.7 - 1-Click AmericasLauncher Installer
+title Larp - Antigravity v0.7 - Tambahkan ke AmericasLauncher
 
 set "HERE=%~dp0"
 if "%HERE:~-1%"=="\" set "HERE=%HERE:~0,-1%"
@@ -16,7 +16,8 @@ if exist "%HERE%\install-americaslauncher.ps1" if exist "%HERE%\bin\larp.exe" (
 )
 
 echo.
-echo [Larp - Antigravity v0.7] Mode Online: mengunduh paket resmi dari GitHub Releases...
+echo [Larp - Antigravity v0.7] Mengunduh paket prebuilt untuk dimasukkan ke AmericasLauncher Anda...
+echo (Catatan: Pastikan AmericasLauncher sudah terpasang di PC Anda.)
 echo.
 
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
@@ -47,6 +48,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
 :done
 echo.
 if errorlevel 1 (
-    echo Instalasi gagal atau dibatalkan. Periksa pesan di atas.
+    echo Proses dibatalkan atau gagal. Periksa pesan di atas.
 )
 pause
