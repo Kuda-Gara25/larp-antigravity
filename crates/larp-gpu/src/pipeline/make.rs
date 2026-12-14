@@ -64,11 +64,14 @@ pub(crate) struct Pending {
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
     dropped: Mutex<Option<(u64, u64, u64)>>,
-    /// A budgeted wait already dropped a draw or dispatch with this
-    /// pipeline: never budget-drop it again (`ready` waits in full), so a
-    /// one-time draw unknown to [`Pending::lasting`] can only be lost once
-    /// per pipeline, not forever (#335).
-    dropped_once: AtomicBool,
+    /// How many distinct frames have budget-dropped a draw with this pipeline
+    /// while workers compile it in the background (capped by `LARP_PIPELINE_WAIT_RETRIES`,
+    /// default `4`), so an unknown one-time draw is never lost forever while giving
+    /// background workers ~130–170 ms across 4 frames to finish without freezing (#335 / v0.8).
+    dropped_frames: AtomicU8,
+    /// Frame token of the most recent budget-drop increment so multiple draws
+    /// referencing the same pipeline in one frame only consume one retry.
+    last_dropped_frame: AtomicU64,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -104,7 +107,8 @@ impl Pending {
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            dropped_frames: AtomicU8::new(0),
+            last_dropped_frame: AtomicU64::new(u64::MAX),
             base: None,
         }
     }
@@ -125,7 +129,8 @@ impl Pending {
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            dropped_frames: AtomicU8::new(0),
+            last_dropped_frame: AtomicU64::new(u64::MAX),
             base: Some(base.clone()),
         }
     }
@@ -645,7 +650,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
-            p.dropped_once.load(Ordering::Relaxed),
+            p.dropped_frames.load(Ordering::Relaxed),
+            pipeline_wait_retries(),
             pipeline_wait_budget(),
             quad_variant_waits(),
         ) {
@@ -656,12 +662,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 // budget so normal pipelines keep the full budget.
             }
             BudgetedWait::Wait(budget) => {
-                wait_budgeted(p, frame, budget);
+                let frame_cap = frame_pipeline_wait_cap().unwrap_or(budget);
+                wait_budgeted(p, frame, budget, frame_cap);
                 if p.made.get().is_none() {
-                    // This pipeline has now lost a draw to the budget once;
-                    // the next ask waits in full (below), so an unknown
-                    // one-time draw can only be lost once, never forever.
-                    p.dropped_once.store(true, Ordering::Relaxed);
+                    // Increment once per distinct frame token so concurrent draws in the
+                    // same frame only consume 1 retry out of `LARP_PIPELINE_WAIT_RETRIES`.
+                    note_budget_drop(&p.dropped_frames, &p.last_dropped_frame, frame);
                 }
             }
             BudgetedWait::DefaultPath => {
@@ -686,16 +692,33 @@ enum BudgetedWait {
     DefaultPath,
 }
 
+/// Default number of distinct frames a non-lasting graphics PSO may budget-drop while
+/// compiling asynchronously in workers (`LARP_PIPELINE_WAIT_RETRIES`, `1` restores legacy
+/// single-frame drop behavior).
+const DEFAULT_PIPELINE_WAIT_RETRIES: u8 = 4;
+const MAX_PIPELINE_WAIT_RETRIES: u8 = 30;
+/// Default cumulative per-frame wait cap across all budgeted misses in one frame
+/// (`LARP_FRAME_PIPELINE_WAIT_CAP_MS`, `0` disables extra frame cap).
+const DEFAULT_FRAME_PIPELINE_WAIT_CAP_MS: u64 = 12;
+
+fn note_budget_drop(dropped_frames: &AtomicU8, last_dropped_frame: &AtomicU64, frame: u64) {
+    if last_dropped_frame.swap(frame, Ordering::Relaxed) != frame {
+        let _ = dropped_frames.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            Some(n.saturating_add(1))
+        });
+    }
+}
+
 /// A quad mask variant that is not lasting is never waited for unless
 /// `LARP_QUAD_VARIANT_WAIT=1` ([`quad_variant_waits`]), with or without a
 /// wait budget: its draw has the base pipeline meanwhile
-/// (`draw::State::quad_pipeline`). A lasting one (its pixel program bakes
-/// into a target kept across frames) keeps the default wait: drawn whole
-/// there, the pixels the mask leaves out would stay.
+/// (`draw::State::quad_pipeline`). A lasting one (compute or pixel bake into
+/// a target kept across frames) ALWAYS keeps the default wait (Invariant #4).
 fn budgeted_wait(
     lasting: bool,
     is_quad_variant: bool,
-    dropped_once: bool,
+    dropped_frames: u8,
+    max_retries: u8,
     budget: Option<Duration>,
     quad_variant_waits: bool,
 ) -> BudgetedWait {
@@ -707,9 +730,43 @@ fn budgeted_wait(
     }
     match budget {
         Some(_) if !lasting && is_quad_variant => BudgetedWait::SkipQuadVariant,
-        Some(d) if !lasting && !dropped_once => BudgetedWait::Wait(d),
+        Some(d) if !lasting && dropped_frames < max_retries => BudgetedWait::Wait(d),
         _ => BudgetedWait::DefaultPath,
     }
+}
+
+fn parse_wait_retries(raw: Option<&str>) -> u8 {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => v
+            .parse::<u8>()
+            .unwrap_or(DEFAULT_PIPELINE_WAIT_RETRIES)
+            .clamp(1, MAX_PIPELINE_WAIT_RETRIES),
+        None => DEFAULT_PIPELINE_WAIT_RETRIES,
+    }
+}
+
+fn pipeline_wait_retries() -> u8 {
+    static RETRIES: OnceLock<u8> = OnceLock::new();
+    *RETRIES.get_or_init(|| {
+        parse_wait_retries(std::env::var("LARP_PIPELINE_WAIT_RETRIES").ok().as_deref())
+    })
+}
+
+fn parse_frame_wait_cap(raw: Option<&str>) -> Option<Duration> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => {
+            let ms = v.parse::<u64>().unwrap_or(DEFAULT_FRAME_PIPELINE_WAIT_CAP_MS);
+            (ms > 0).then(|| Duration::from_millis(ms))
+        }
+        None => Some(Duration::from_millis(DEFAULT_FRAME_PIPELINE_WAIT_CAP_MS)),
+    }
+}
+
+fn frame_pipeline_wait_cap() -> Option<Duration> {
+    static CAP: OnceLock<Option<Duration>> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        parse_frame_wait_cap(std::env::var("LARP_FRAME_PIPELINE_WAIT_CAP_MS").ok().as_deref())
+    })
 }
 
 /// Whether a draw waits for its quad mask variant (`Pending::quad_of`)
@@ -1553,6 +1610,55 @@ fn claim_tier1_unqueued(p: &Pending) -> bool {
     true
 }
 
+/// Minimum draw calls per presented frame that indicate active gameplay (vs menu/pause/load).
+const GAMEPLAY_ACTIVE_MIN_DRAWS: u64 = 250;
+/// Grace window after active gameplay before Tier 1 EcoQoS background prewarming resumes.
+const GAMEPLAY_IDLE_GRACE_MS: u64 = 2_500;
+
+static GAMEPLAY_CLOCK_EPOCH: OnceLock<Instant> = OnceLock::new();
+/// Monotonic timestamp (ms + 1; 0 = never active) of the latest active gameplay frame.
+static LAST_ACTIVE_GAMEPLAY_MS: AtomicU64 = AtomicU64::new(0);
+/// Telemetry counter: number of 500 ms Tier 1 pause cycles while gameplay was active.
+static TIER1_GAMEPLAY_PAUSES: AtomicU64 = AtomicU64::new(0);
+
+fn monotonic_ms_nonzero() -> u64 {
+    let epoch = *GAMEPLAY_CLOCK_EPOCH.get_or_init(Instant::now);
+    (epoch.elapsed().as_millis() as u64).saturating_add(1)
+}
+
+/// Called once per presented frame from `host.rs` with that frame's draw count.
+/// Marks gameplay active whenever `draws_this_frame >= 250` so `larp-pipelines-tier1`
+/// never competes with active gameplay for `nvwgf2umx.dll` / `pipelines.lib`.
+pub(crate) fn note_gameplay_draws(draws_this_frame: u64) {
+    if draws_this_frame >= GAMEPLAY_ACTIVE_MIN_DRAWS {
+        LAST_ACTIVE_GAMEPLAY_MS.store(monotonic_ms_nonzero(), Ordering::Relaxed);
+    }
+}
+
+fn is_gameplay_recently_active(last_active_ms: u64, now_ms: u64, grace_ms: u64) -> bool {
+    last_active_ms != 0 && now_ms.saturating_sub(last_active_ms) < grace_ms
+}
+
+fn gameplay_recently_active(grace_ms: u64) -> bool {
+    is_gameplay_recently_active(
+        LAST_ACTIVE_GAMEPLAY_MS.load(Ordering::Relaxed),
+        monotonic_ms_nonzero(),
+        grace_ms,
+    )
+}
+
+fn tier1_gameplay_pause_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_TIER1_GAMEPLAY_PAUSE").map_or(true, |v| v.trim() != "0")
+    })
+}
+
+/// Telemetry snapshot for v0.8 Gelombang 1 (`tier1_gameplay_pauses`).
+pub(crate) fn v08_tier1_gameplay_pauses() -> u64 {
+    TIER1_GAMEPLAY_PAUSES.load(Ordering::Relaxed)
+}
+
 fn spawn_tier1_background(tier1: Vec<Arc<Pending>>) {
     if tier1.is_empty() {
         return;
@@ -1575,6 +1681,15 @@ fn spawn_tier1_background(tier1: Vec<Arc<Pending>>) {
                 // Respect > 4 GiB system commit headroom guard before warming another blob.
                 while SystemCommit::sample().is_some_and(|c| c.headroom() <= TIER1_MIN_COMMIT_HEADROOM) {
                     std::thread::sleep(Duration::from_millis(1000));
+                }
+                // Pause Tier 1 prewarming while active gameplay is running (`>= 250 draws/frame`
+                // within the last 2.5 s) so background `CreatePipelineState` never stalls frames;
+                // resumes automatically during menus, pause screens, and loading screens.
+                while tier1_gameplay_pause_enabled()
+                    && gameplay_recently_active(GAMEPLAY_IDLE_GRACE_MS)
+                {
+                    TIER1_GAMEPLAY_PAUSES.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(500));
                 }
                 if p.made.get().is_some()
                     || p.warmed.load(Ordering::Relaxed)
@@ -1979,13 +2094,13 @@ fn wait(p: &Pending, frame: u64) {
     });
 }
 
-/// Waits up to `budget` per title frame (shared across all threads) for a
-/// worker to finish `p`, never calling `make_here()` on the title thread.
-fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
+/// Waits up to `per_pipeline_budget` (within `frame_cap` cumulative per title frame across
+/// all threads) for a worker to finish `p`, never calling `make_here()` on the title thread.
+fn wait_budgeted(p: &Pending, frame: u64, per_pipeline_budget: Duration, frame_cap: Duration) {
     let _zone = larp_tracy::zone!("pipeline: budgeted worker wait");
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
-    run_with_frame_budget(&SPENT, budget, frame, |left| {
-        until_made(p, left);
+    run_with_frame_budget(&SPENT, frame_cap, frame, |left| {
+        until_made(p, left.min(per_pipeline_budget));
     });
 }
 
@@ -3007,23 +3122,73 @@ mod tests {
         // With LARP_QUAD_VARIANT_WAIT=1, an unset budget keeps the default path.
         for lasting in [false, true] {
             for is_quad in [false, true] {
-                for dropped_once in [false, true] {
-                    assert_eq!(budgeted_wait(lasting, is_quad, dropped_once, None, true), BudgetedWait::DefaultPath);
+                for dropped_frames in [0u8, 1u8] {
+                    assert_eq!(
+                        budgeted_wait(lasting, is_quad, dropped_frames, 1, None, true),
+                        BudgetedWait::DefaultPath
+                    );
                 }
             }
         }
         // Lasting pipelines keep the default wait path.
-        assert_eq!(budgeted_wait(true, false, false, b, true), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, true, false, b, true), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, false, 0, 1, b, true), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, true, 0, 1, b, true), BudgetedWait::DefaultPath);
         // Non-lasting quad_mask variants skip spending wait budget (base fallback).
-        assert_eq!(budgeted_wait(false, true, false, b, true), BudgetedWait::SkipQuadVariant);
-        assert_eq!(budgeted_wait(false, true, true, b, true), BudgetedWait::SkipQuadVariant);
-        // Normal non-lasting pipelines spend budget once, then fall back to DefaultPath.
+        assert_eq!(budgeted_wait(false, true, 0, 1, b, true), BudgetedWait::SkipQuadVariant);
+        assert_eq!(budgeted_wait(false, true, 1, 1, b, true), BudgetedWait::SkipQuadVariant);
+        // Normal non-lasting pipelines spend budget once when max_retries=1, then DefaultPath.
         assert_eq!(
-            budgeted_wait(false, false, false, b, true),
+            budgeted_wait(false, false, 0, 1, b, true),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
-        assert_eq!(budgeted_wait(false, false, true, b, true), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(false, false, 1, 1, b, true), BudgetedWait::DefaultPath);
+    }
+
+    #[test]
+    fn non_lasting_graphics_pso_retries_across_frames_and_caps_per_frame_wait_while_lasting_waits_in_full() {
+        assert_eq!(parse_wait_retries(None), DEFAULT_PIPELINE_WAIT_RETRIES);
+        assert_eq!(parse_wait_retries(Some("1")), 1);
+        assert_eq!(parse_wait_retries(Some("0")), 1);
+        assert_eq!(parse_wait_retries(Some("6")), 6);
+        assert_eq!(
+            parse_frame_wait_cap(None),
+            Some(Duration::from_millis(DEFAULT_FRAME_PIPELINE_WAIT_CAP_MS))
+        );
+        assert_eq!(parse_frame_wait_cap(Some("0")), None);
+        assert_eq!(parse_frame_wait_cap(Some("10")), Some(Duration::from_millis(10)));
+
+        let budget = Some(Duration::from_millis(6));
+        let max_retries = DEFAULT_PIPELINE_WAIT_RETRIES; // 4
+        let dropped = AtomicU8::new(0);
+        let last_frame = AtomicU64::new(u64::MAX);
+
+        // Frames 10..13: non-lasting graphics PSO retries once per distinct frame, even if hit
+        // multiple times within the same frame.
+        for f in 10..14u64 {
+            assert_eq!(
+                budgeted_wait(false, false, dropped.load(Ordering::Relaxed), max_retries, budget, false),
+                BudgetedWait::Wait(Duration::from_millis(6))
+            );
+            note_budget_drop(&dropped, &last_frame, f);
+            note_budget_drop(&dropped, &last_frame, f); // duplicate in same frame does not consume another retry
+            assert_eq!(dropped.load(Ordering::Relaxed), (f - 9) as u8);
+        }
+
+        // Frame 14 (5th frame): retries exhausted -> falls back to DefaultPath (never lost forever).
+        assert_eq!(
+            budgeted_wait(false, false, dropped.load(Ordering::Relaxed), max_retries, budget, false),
+            BudgetedWait::DefaultPath
+        );
+
+        // Invariant #4: lasting pipelines (compute + BAKE_PIXEL_SHADERS) ALWAYS wait in full.
+        assert_eq!(budgeted_wait(true, false, 0, max_retries, budget, false), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, true, 0, max_retries, budget, false), BudgetedWait::DefaultPath);
+
+        // Gameplay-aware Tier 1 pause detector.
+        assert!(!is_gameplay_recently_active(0, 10_000, GAMEPLAY_IDLE_GRACE_MS));
+        assert!(is_gameplay_recently_active(5_000, 6_000, GAMEPLAY_IDLE_GRACE_MS));
+        assert!(is_gameplay_recently_active(5_000, 7_499, GAMEPLAY_IDLE_GRACE_MS));
+        assert!(!is_gameplay_recently_active(5_000, 7_500, GAMEPLAY_IDLE_GRACE_MS));
     }
 
     #[test]
@@ -3039,17 +3204,23 @@ mod tests {
     fn quad_mask_variants_are_not_waited_for_by_default() {
         let b = Some(Duration::from_millis(8));
         for budget in [None, b] {
-            for dropped_once in [false, true] {
-                assert_eq!(budgeted_wait(false, true, dropped_once, budget, false), BudgetedWait::SkipQuadVariant);
+            for dropped_frames in [0u8, 1u8] {
+                assert_eq!(
+                    budgeted_wait(false, true, dropped_frames, 1, budget, false),
+                    BudgetedWait::SkipQuadVariant
+                );
                 // A lasting variant (a bake target) keeps the default wait.
-                assert_eq!(budgeted_wait(true, true, dropped_once, budget, false), BudgetedWait::DefaultPath);
+                assert_eq!(
+                    budgeted_wait(true, true, dropped_frames, 1, budget, false),
+                    BudgetedWait::DefaultPath
+                );
             }
         }
         // Other pipelines are unchanged by it.
-        assert_eq!(budgeted_wait(false, false, false, None, false), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, false, false, None, false), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(false, false, 0, 1, None, false), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, false, 0, 1, None, false), BudgetedWait::DefaultPath);
         assert_eq!(
-            budgeted_wait(false, false, false, b, false),
+            budgeted_wait(false, false, 0, 1, b, false),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
     }

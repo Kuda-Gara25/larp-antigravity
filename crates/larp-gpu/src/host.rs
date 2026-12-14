@@ -14705,6 +14705,8 @@ struct Meter {
     /// The logged line's figures since it was last logged.
     headline: Headline,
     drawn: u64,
+    /// Monotonic draw count at the previous presented frame (for gameplay activity detection).
+    last_frame_drawn: u64,
     logged: std::time::Instant,
     /// When the frame before was presented, and the times between
     /// presents since the last logged line, in microseconds
@@ -14725,6 +14727,7 @@ impl Meter {
             line_frames: 0,
             headline: Headline::default(),
             drawn: crate::draw::drawn(),
+            last_frame_drawn: crate::draw::drawn(),
             logged: now,
             presented: None,
             intervals: Vec::new(),
@@ -14792,6 +14795,10 @@ impl Meter {
             };
             crate::telemetry::record_frame_interval(us, crate::pipeline::making(), shared_mb);
         }
+        let drawn_now = crate::draw::drawn();
+        let frame_draws = drawn_now.saturating_sub(self.last_frame_drawn);
+        self.last_frame_drawn = drawn_now;
+        crate::pipeline::note_gameplay_draws(frame_draws);
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
         #[cfg(feature = "diagnostics")]

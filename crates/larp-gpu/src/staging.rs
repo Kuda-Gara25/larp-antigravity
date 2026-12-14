@@ -25,6 +25,7 @@
 //! in one section of the user's lock, the cut included, so that a later
 //! copy holds later bytes whichever threads make them.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -35,7 +36,17 @@ use crate::host::host;
 const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
+/// Default idle trim timeout for `GPU_UPLOAD` arenas when VRAM is comfortable.
 const IDLE_MS: u64 = 5_000;
+/// Idle trim timeout for system-RAM `D3D12_HEAP_TYPE_UPLOAD` spare arenas above the warm floor.
+/// Keeping system-RAM upload arenas alive for 60 s eliminates the WDDM 5-second thrash cycle
+/// (`+64/+128 MiB` synchronous `CreateCommittedResource(UPLOAD)` hitches) at 0 bytes of VRAM cost.
+const UPLOAD_IDLE_MS: u64 = 60_000;
+/// Default warm pool floor (MiB) kept resident per `Staging` instance for system-RAM `UPLOAD` arenas
+/// (`64 MiB` = 4 arenas of 16 MiB; 0 bytes VRAM). Override with `LARP_STAGING_KEEP_UPLOAD_MB`.
+const DEFAULT_KEEP_UPLOAD_MB: u64 = 64;
+/// Upper safety clamp for `LARP_STAGING_KEEP_UPLOAD_MB` (MiB).
+const MAX_KEEP_UPLOAD_MB: u64 = 512;
 /// Proactive spare-arena trim intervals for `GPU_UPLOAD` arenas under VRAM Pressure / Emergency.
 const GPU_UPLOAD_PRESSURE_IDLE_MS: u64 = 1_000;
 const GPU_UPLOAD_EMERGENCY_IDLE_MS: u64 = 500;
@@ -46,6 +57,10 @@ static GPU_UPLOAD_ARENA_BYTES: AtomicU64 = AtomicU64::new(0);
 static GPU_UPLOAD_PROMOTED: AtomicU64 = AtomicU64::new(0);
 static GPU_UPLOAD_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
+/// v0.8 Gelombang 1 (Langkah 1.1): system-RAM `UPLOAD` warm-pool telemetry counters.
+static UPLOAD_ARENAS_REUSED: AtomicU64 = AtomicU64::new(0);
+static UPLOAD_ARENAS_TRIMMED: AtomicU64 = AtomicU64::new(0);
+
 /// Telemetry snapshot for Gelombang 1 (`promoted`, `fallbacks`, `live_bytes`).
 pub(crate) fn wave1_stats() -> (u64, u64, u64) {
     (
@@ -53,6 +68,31 @@ pub(crate) fn wave1_stats() -> (u64, u64, u64) {
         GPU_UPLOAD_FALLBACKS.load(Ordering::Relaxed),
         GPU_UPLOAD_ARENA_BYTES.load(Ordering::Relaxed),
     )
+}
+
+/// Telemetry snapshot for v0.8 Gelombang 1 (`upload_arenas_reused`, `upload_arenas_trimmed`).
+pub(crate) fn v08_upload_pool_stats() -> (u64, u64) {
+    (
+        UPLOAD_ARENAS_REUSED.load(Ordering::Relaxed),
+        UPLOAD_ARENAS_TRIMMED.load(Ordering::Relaxed),
+    )
+}
+
+/// Parses `LARP_STAGING_KEEP_UPLOAD_MB` (MiB of system-RAM `UPLOAD` arenas kept warm per
+/// `Staging` instance). `0` restores legacy trimming with no warm floor.
+fn parse_keep_upload_mb(raw: Option<&str>) -> u64 {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => v.parse::<u64>().unwrap_or(DEFAULT_KEEP_UPLOAD_MB).min(MAX_KEEP_UPLOAD_MB),
+        None => DEFAULT_KEEP_UPLOAD_MB,
+    }
+}
+
+fn keep_upload_arenas() -> usize {
+    static KEEP: OnceLock<usize> = OnceLock::new();
+    *KEEP.get_or_init(|| {
+        let mb = parse_keep_upload_mb(std::env::var("LARP_STAGING_KEEP_UPLOAD_MB").ok().as_deref());
+        (mb / (ARENA >> 20)) as usize
+    })
 }
 
 /// Leak-proof RAII lease accounting for a `GPU_UPLOAD`-backed staging arena.
@@ -77,8 +117,11 @@ fn try_reserve_gpu_upload(counter: &AtomicU64, bytes: u64, budget: u64) -> bool 
         .is_ok()
 }
 
-/// Spare arena idle trim timeout: trims `GPU_UPLOAD` arenas proactively under
-/// VRAM Governor Tier 2 (1.0 s) and Tier 3 (0.5 s) so VRAM is freed immediately.
+/// Spare arena idle trim timeout:
+/// - `GPU_UPLOAD` (VRAM) arenas trim proactively under VRAM Governor Tier 2 (1.0 s) and
+///   Tier 3 (0.5 s) so VRAM is freed immediately (Invariant #7).
+/// - System-RAM `UPLOAD` arenas use a 60 s idle TTL (and only trim above `keep_upload_arenas`)
+///   so WDDM does not thrash `+64/+128 MiB` allocations every 5 seconds.
 fn arena_idle_ms(tier: u64, is_gpu_upload: bool) -> u64 {
     if is_gpu_upload {
         match tier {
@@ -87,8 +130,33 @@ fn arena_idle_ms(tier: u64, is_gpu_upload: bool) -> u64 {
             _ => IDLE_MS,
         }
     } else {
-        IDLE_MS
+        UPLOAD_IDLE_MS
     }
+}
+
+/// Pure trim decision shared by [`Staging::trim`] and offline unit tests.
+/// Never exempts `is_gpu_upload` arenas from trimming (Invariant #7).
+fn should_trim_arena(
+    is_current: bool,
+    is_gpu_upload: bool,
+    live_sys_upload: usize,
+    keep_sys_upload: usize,
+    usage: &mut Usage,
+    finished: u64,
+    now: u64,
+    tier: u64,
+) -> bool {
+    if is_current {
+        return false;
+    }
+    let idle_ms = arena_idle_ms(tier, is_gpu_upload);
+    if is_gpu_upload {
+        return usage.expired_after(finished, now, idle_ms);
+    }
+    if live_sys_upload <= keep_sys_upload {
+        return false;
+    }
+    usage.expired_after(finished, now, idle_ms)
 }
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
@@ -183,7 +251,11 @@ impl Staging {
             let Some(i) = free else {
                 return Err(want(false));
             };
-            self.arenas[i].as_mut().unwrap().used = 0;
+            let arena = self.arenas[i].as_mut().unwrap();
+            arena.used = 0;
+            if arena.gpu_upload.is_none() {
+                UPLOAD_ARENAS_REUSED.fetch_add(1, Ordering::Relaxed);
+            }
             self.current = Some(i);
         }
         Ok(self.cut_current(piece))
@@ -270,18 +342,48 @@ impl Staging {
     }
 
     /// Takes spare arenas no upload has used for a while. Keep the current
-    /// arena ready for the next cut. The caller drops the returned buffers
-    /// outside its lock.
+    /// arena ready for the next cut, and retain up to `LARP_STAGING_KEEP_UPLOAD_MB`
+    /// of system-RAM `UPLOAD` arenas warm (never applying the warm floor to VRAM
+    /// `GPU_UPLOAD` arenas). The caller drops the returned buffers outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
-        let mut released = Vec::new();
         let tier = crate::cardmem::governor_tier();
+        let keep_sys_upload = keep_upload_arenas();
+        self.trim_with_policy(finished, now, tier, keep_sys_upload)
+    }
+
+    fn trim_with_policy(
+        &mut self,
+        finished: u64,
+        now: u64,
+        tier: u64,
+        keep_sys_upload: usize,
+    ) -> Vec<ID3D12Resource> {
+        let mut released = Vec::new();
+        let mut live_sys_upload = self
+            .arenas
+            .iter()
+            .filter(|slot| slot.as_ref().is_some_and(|a| a.gpu_upload.is_none()))
+            .count();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current
-                && slot.as_mut().is_some_and(|a| {
-                    let idle_ms = arena_idle_ms(tier, a.gpu_upload.is_some());
-                    a.usage.expired_after(finished, now, idle_ms)
-                })
-            {
+            let is_current = Some(i) == self.current;
+            let Some(arena) = slot.as_mut() else {
+                continue;
+            };
+            let is_gpu_upload = arena.gpu_upload.is_some();
+            if should_trim_arena(
+                is_current,
+                is_gpu_upload,
+                live_sys_upload,
+                keep_sys_upload,
+                &mut arena.usage,
+                finished,
+                now,
+                tier,
+            ) {
+                if !is_gpu_upload {
+                    live_sys_upload = live_sys_upload.saturating_sub(1);
+                    UPLOAD_ARENAS_TRIMMED.fetch_add(1, Ordering::Relaxed);
+                }
                 released.push(slot.take().unwrap().buffer);
             }
         }
@@ -383,13 +485,56 @@ mod tests {
 
     #[test]
     fn gpu_upload_arena_idle_shortens_under_vram_pressure() {
-        assert_eq!(arena_idle_ms(0, false), IDLE_MS);
-        assert_eq!(arena_idle_ms(3, false), IDLE_MS);
+        assert_eq!(arena_idle_ms(0, false), UPLOAD_IDLE_MS);
+        assert_eq!(arena_idle_ms(3, false), UPLOAD_IDLE_MS);
         assert_eq!(arena_idle_ms(0, true), IDLE_MS);
         assert_eq!(arena_idle_ms(1, true), IDLE_MS);
         assert_eq!(arena_idle_ms(2, true), GPU_UPLOAD_PRESSURE_IDLE_MS);
         assert_eq!(arena_idle_ms(3, true), GPU_UPLOAD_EMERGENCY_IDLE_MS);
         assert_eq!(arena_idle_ms(5, true), GPU_UPLOAD_EMERGENCY_IDLE_MS);
+    }
+
+    #[test]
+    fn staging_keeps_system_upload_floor_while_trimming_gpu_upload_under_pressure() {
+        assert_eq!(parse_keep_upload_mb(None), DEFAULT_KEEP_UPLOAD_MB);
+        assert_eq!(parse_keep_upload_mb(Some("0")), 0);
+        assert_eq!(parse_keep_upload_mb(Some("128")), 128);
+        assert_eq!(parse_keep_upload_mb(Some("9999")), MAX_KEEP_UPLOAD_MB);
+
+        // Simulate 5 system-RAM UPLOAD arenas (1 current + 4 spares) plus 1 VRAM GPU_UPLOAD spare
+        // under VRAM Governor Tier 2 (Pressure) with warm floor = 4 system-RAM arenas (64 MiB).
+        let keep_floor = 4usize;
+        let tier = 2u64;
+        let finished = 10u64;
+        let mut sys_spares = [
+            Usage { waiting: 0, sent_in: 8, idle_since: Some(0) },
+            Usage { waiting: 0, sent_in: 8, idle_since: Some(0) },
+            Usage { waiting: 0, sent_in: 8, idle_since: Some(0) },
+            Usage { waiting: 0, sent_in: 8, idle_since: Some(0) },
+        ];
+        let mut gpu_spare = Usage { waiting: 0, sent_in: 8, idle_since: Some(0) };
+
+        // At t = 1_000 ms (Tier 2 GPU_UPLOAD timeout): VRAM GPU_UPLOAD spare trims immediately,
+        // while system-RAM UPLOAD spares are untouched (below 60_000 ms TTL).
+        assert!(should_trim_arena(false, true, 5, keep_floor, &mut gpu_spare, finished, 1_000, tier));
+        assert!(!should_trim_arena(false, false, 5, keep_floor, &mut sys_spares[0], finished, 5_000, tier));
+
+        // At t = 60_000 ms (UPLOAD_IDLE_MS): only the 1 surplus system-RAM arena above the
+        // 4-arena warm floor is trimmed; the remaining 4 (1 current + 3 spares) stay resident.
+        let mut live_sys = 5usize;
+        let mut trimmed = 0usize;
+        for u in &mut sys_spares {
+            if should_trim_arena(false, false, live_sys, keep_floor, u, finished, UPLOAD_IDLE_MS, tier) {
+                live_sys -= 1;
+                trimmed += 1;
+            }
+        }
+        assert_eq!(trimmed, 1);
+        assert_eq!(live_sys, keep_floor);
+
+        // With warm floor = 0 (`LARP_STAGING_KEEP_UPLOAD_MB=0`), all expired spares trim.
+        let mut zero_floor_spare = Usage { waiting: 0, sent_in: 8, idle_since: Some(0) };
+        assert!(should_trim_arena(false, false, 2, 0, &mut zero_floor_spare, finished, UPLOAD_IDLE_MS, tier));
     }
 
     #[test]
@@ -406,11 +551,11 @@ mod tests {
         assert_eq!(first.arena, Some(0));
         assert_eq!(active.arena, Some(1));
 
-        assert!(staging.trim(7, IDLE_MS).is_empty());
+        assert!(staging.trim_with_policy(7, UPLOAD_IDLE_MS, 0, 0).is_empty());
         staging.taken(first.arena, 8);
-        assert!(staging.trim(7, IDLE_MS * 2).is_empty());
-        assert!(staging.trim(8, IDLE_MS * 3).is_empty());
-        let released = staging.trim(8, IDLE_MS * 4);
+        assert!(staging.trim_with_policy(7, UPLOAD_IDLE_MS * 2, 0, 0).is_empty());
+        assert!(staging.trim_with_policy(8, UPLOAD_IDLE_MS * 3, 0, 0).is_empty());
+        let released = staging.trim_with_policy(8, UPLOAD_IDLE_MS * 4, 0, 0);
         assert_eq!(released.as_slice(), &[first.buffer]);
         assert!(staging.arenas[0].is_none());
         staging.taken(active.arena, 9);

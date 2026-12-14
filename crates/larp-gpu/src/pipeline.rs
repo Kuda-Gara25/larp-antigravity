@@ -1014,6 +1014,17 @@ pub fn wait_until_all_made() {
     make::wait_until_all_made();
 }
 
+/// Records the draw count of the latest presented frame so Tier 1 EcoQoS
+/// background prewarming pauses automatically during active gameplay.
+pub(crate) fn note_gameplay_draws(draws_this_frame: u64) {
+    make::note_gameplay_draws(draws_this_frame);
+}
+
+/// Telemetry snapshot for v0.8 Gelombang 1 (`tier1_gameplay_pauses`).
+pub(crate) fn v08_tier1_gameplay_pauses() -> u64 {
+    make::v08_tier1_gameplay_pauses()
+}
+
 /// The detour that calls [`wait_until_all_made`] is placed
 /// (`make::render_phases_hooked`).
 pub fn render_phases_hooked() {

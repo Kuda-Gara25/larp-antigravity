@@ -48,7 +48,7 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 33] = [
+const RUNTIME_ONLY: [&str; 39] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -56,6 +56,9 @@ const RUNTIME_ONLY: [&str; 33] = [
     "LARP_QUAD_PREWARM",
     "LARP_QUAD_VARIANT_WAIT",
     "LARP_PIPELINE_WAIT_MS",
+    "LARP_PIPELINE_WAIT_RETRIES",
+    "LARP_FRAME_PIPELINE_WAIT_CAP_MS",
+    "LARP_TIER1_GAMEPLAY_PAUSE",
     "LARP_PIPELINE_HOLD_PRIORITY",
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
     "LARP_WORKER_STACK_MB",
@@ -66,6 +69,7 @@ const RUNTIME_ONLY: [&str; 33] = [
     "LARP_ADAPTIVE_EVICT",
     "LARP_GPU_UPLOAD_RINGS",
     "LARP_GPU_UPLOAD_BUDGET_MB",
+    "LARP_STAGING_KEEP_UPLOAD_MB",
     "LARP_BARRIER_BATCH",
     "LARP_COPY_MEMO",
     "LARP_COPY_MEMO_RANGE",
@@ -82,6 +86,8 @@ const RUNTIME_ONLY: [&str; 33] = [
     "LARP_PREWARM_UNDRAWN",
     "LARP_HEAVY_PSO_CONCURRENCY",
     "LARP_RT_TLAS_FAST_TRACE",
+    "LARP_DLSS_PRESET",
+    "LARP_FG_HIRES_PACER",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];

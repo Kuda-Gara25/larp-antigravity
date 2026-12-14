@@ -16,7 +16,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const BUILD_LABEL: &str = "Larp-Antigravity-0.7.0";
+const BUILD_LABEL: &str = "Larp-Antigravity-0.8.0-g1";
 const STUTTER_THRESHOLD_US: u32 = 50_000;
 const MAX_INTERVAL_HISTORY: usize = 120_000;
 const MAX_HOTSPOT_ENTRIES: usize = 256;
@@ -491,6 +491,10 @@ impl SessionState {
         let stream_refused_mb = stream_refused_bytes as f64 / (1024.0 * 1024.0);
         let (rt_blas_compacted, rt_blas_saved_bytes) = crate::rt::compaction_stats();
         let rt_blas_saved_mb = rt_blas_saved_bytes as f64 / (1024.0 * 1024.0);
+        let (upload_arenas_reused, upload_arenas_trimmed) = crate::staging::v08_upload_pool_stats();
+        let (fg_hires_pacer, fg_double_present_prevented) = crate::dlssfg::v08_pacer_stats();
+        let tier1_gameplay_pauses = crate::pipeline::v08_tier1_gameplay_pauses();
+        let dlss_preset = crate::dlss::active_preset_name();
         let rr_active = crate::rr::asked();
         let cfg_upscaler = env_json_str("LARP_UPSCALER", "default");
         let cfg_scale = env_json_str("LARP_UPSCALER_SCALE", "default");
@@ -551,9 +555,10 @@ impl SessionState {
                 "  \"v07_wave1\": {{\"placement_mode\":\"{}\",\"soft_cpuset_binds\":{},\"hard_affinity_binds\":{},\"sendprep_splits\":{},\"sendprep_groups\":{},\"sendprep_3plus_splits\":{},\"telemetry_ecoqos\":{}}},\n",
                 "  \"v07_wave2\": {{\"shader_replace_usable\":{},\"shader_replace_applied\":{},\"shader_replace_refused\":{},\"foliage_6539_loaded\":{},\"foliage_64ea_loaded\":{},\"foliage_6539_applied\":{},\"foliage_64ea_applied\":{},\"depth_twin_eligible\":{},\"depth_twin_materialized\":{},\"depth_twin_saved_mb\":{:.1},\"depth_twin_live_mb\":{:.1},\"depth_twin_never_written\":{},\"stream_refusals\":{},\"stream_refused_mb\":{:.1}}},\n",
                 "  \"v07_wave3\": {{\"native_f16\":{},\"native_f16_ops\":{},\"remat_moved\":{},\"vec_loads_coalesced\":{},\"rt_blas_compacted\":{},\"rt_blas_saved_mb\":{:.1}}},\n",
+                "  \"v08_wave1\": {{\"upload_arenas_reused\":{},\"upload_arenas_trimmed\":{},\"fg_hires_pacer\":{},\"fg_double_present_prevented\":{},\"tier1_gameplay_pauses\":{}}},\n",
                 "  \"stall_breakdown\": {{\"pipeline_wait\":{},\"vram_spill\":{},\"frame_stall\":{}}},\n",
                 "  \"draw_buckets\": {{\"light\":{},\"medium\":{},\"dense\":{},\"extreme\":{}}},\n",
-                "  \"active_config\": {{\"rr_active\":{},\"upscaler\":\"{}\",\"upscaler_scale\":\"{}\",\"frame_gen\":\"{}\",\"resolution\":\"{}\",\"view_heap_limit\":{}}},\n",
+                "  \"active_config\": {{\"rr_active\":{},\"upscaler\":\"{}\",\"upscaler_scale\":\"{}\",\"dlss_preset\":\"{}\",\"frame_gen\":\"{}\",\"resolution\":\"{}\",\"view_heap_limit\":{}}},\n",
                 "  \"capabilities\": {},\n",
                 "  \"top_hotspot_pipelines\": [{}]\n",
                 "}}\n"
@@ -638,6 +643,11 @@ impl SessionState {
             vec_loads_coalesced,
             rt_blas_compacted,
             rt_blas_saved_mb,
+            upload_arenas_reused,
+            upload_arenas_trimmed,
+            fg_hires_pacer,
+            fg_double_present_prevented,
+            tier1_gameplay_pauses,
             self.total_pipeline_waits,
             self.total_vram_spills,
             self.total_frame_stalls,
@@ -648,6 +658,7 @@ impl SessionState {
             rr_active,
             cfg_upscaler,
             cfg_scale,
+            dlss_preset,
             cfg_fg,
             cfg_res,
             view_heap_limit,
@@ -992,7 +1003,7 @@ mod tests {
         st.push_periodic(&sample, nvml, 48.5);
         let line = format_periodic_line(1_700_000_000_000, &sample, nvml, 48.5);
         assert!(line.contains("\"kind\":\"sample\""));
-        assert!(line.contains("\"build\":\"Larp-Antigravity-0.7.0\""));
+        assert!(line.contains("\"build\":\"Larp-Antigravity-0.8.0-g1\""));
         assert!(line.contains("\"gpu_temp_c\":74"));
         assert!(line.contains("\"gpu_power_w\":95.2"));
         assert!(line.contains("\"io_mb_s\":48.5"));
@@ -1016,6 +1027,13 @@ mod tests {
         assert!(summary.contains("\"vec_loads_coalesced\":"));
         assert!(summary.contains("\"rt_blas_compacted\":"));
         assert!(summary.contains("\"rt_blas_saved_mb\":"));
+        assert!(summary.contains("\"v08_wave1\": {"));
+        assert!(summary.contains("\"upload_arenas_reused\":"));
+        assert!(summary.contains("\"upload_arenas_trimmed\":"));
+        assert!(summary.contains("\"fg_hires_pacer\":"));
+        assert!(summary.contains("\"fg_double_present_prevented\":"));
+        assert!(summary.contains("\"tier1_gameplay_pauses\":"));
+        assert!(summary.contains("\"dlss_preset\":\""));
         assert!(summary.contains("\"draw_buckets\": {"));
         assert!(summary.contains("\"medium\":{\"samples\":1,\"avg_fps\":39.50"));
         assert!(summary.contains("\"gpu_bound_pct\":100.0"));
