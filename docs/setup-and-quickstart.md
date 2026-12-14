@@ -122,9 +122,16 @@ Saves are **100% compatible** across Darner, VIctory, FoxHound, and Larp because
 
 ---
 
-## 5. Using `larp` Inside AmericasLauncher (Optional)
+## 5. Using `larp` Inside AmericasLauncher (1-Click Recommended)
 
-Larp does not require an external launcher, but if you want to build and launch this fork from **AmericasLauncher** (credit to `u/xI_AM_AFRICAx`):
+### Option A — Automatic 1-Click Installer (No JSON / Rust Required)
+1. Close **AmericasLauncher**.
+2. Download **`Install-AmericasLauncher.cmd`** directly from [**Releases**](https://github.com/mahmudintaginting2024/larp-antigravity/releases/latest) *(or extract `larp-antigravity-v0.7-win64-FULL.zip` and double-click **`Install-AmericasLauncher.cmd`** inside the extracted folder)*.
+3. The installer automatically detects your AmericasLauncher folder and GPU vendor (**NVIDIA** or **AMD**), installs the prebuilt runtime into `%LOCALAPPDATA%\AmericasLauncher\sources\larp-antigravity` (preserving existing saves & shader cache), and registers **`Larp - Antigravity (v0.7)`** in `Data\runners.json` and `config.json`.
+4. Reopen **AmericasLauncher**, verify **`Larp - Antigravity (v0.7)`** is selected, and click **Launch**.
+
+### Option B — Manual Source-Build Entry (Advanced Developers Only)
+If you prefer compiling from source inside AmericasLauncher (requires Git, Visual Studio 2022 C++ Build Tools, and Rust):
 
 1. Close **AmericasLauncher**.
 2. Open `<AmericasLauncher>\Data\runners.json` in Notepad.

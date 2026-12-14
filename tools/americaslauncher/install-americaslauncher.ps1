@@ -1,0 +1,453 @@
+#requires -Version 5.1
+<#
+.SYNOPSIS
+    1-Click Installer untuk Larp - Antigravity v0.7 ke AmericasLauncher (NVIDIA & AMD).
+.DESCRIPTION
+    Menginstal paket runtime prebuilt `larp-antigravity` ke `%LOCALAPPDATA%\AmericasLauncher\sources\larp-antigravity`
+    tanpa menghapus save game (`data\`) maupun shader cache (`cache\`), mendeteksi GPU (NVIDIA / AMD),
+    serta mendaftarkan runner `Larp - Antigravity (v0.7)` di `Data\runners.json` dan `config.json`.
+#>
+param(
+    [string]$SourceDir,
+    [string]$AmericasLauncherDir,
+    [string]$AppDataLauncherDir = (Join-Path $env:LOCALAPPDATA 'AmericasLauncher'),
+    [switch]$NonInteractive
+)
+
+$ErrorActionPreference = 'Stop'
+
+function Resolve-SourceDir {
+    param([string]$Candidate)
+    if ($Candidate -and (Test-Path (Join-Path $Candidate 'bin\larp.exe'))) {
+        return (Resolve-Path $Candidate).Path
+    }
+    $scriptParent = Split-Path -Parent $PSScriptRoot
+    foreach ($dir in @($PSScriptRoot, $scriptParent)) {
+        if ($dir -and (Test-Path (Join-Path $dir 'bin\larp.exe'))) {
+            return (Resolve-Path $dir).Path
+        }
+    }
+    throw 'Folder paket Larp (berisi bin\larp.exe) tidak ditemukan.'
+}
+
+function Test-IsAmericasLauncherDir {
+    param([string]$Dir)
+    if ([string]::IsNullOrWhiteSpace($Dir) -or -not (Test-Path $Dir)) {
+        return $false
+    }
+    $hasExe = Test-Path (Join-Path $Dir 'AmericasLauncher.exe')
+    $hasRunners = Test-Path (Join-Path $Dir 'Data\runners.json')
+    return ($hasExe -or $hasRunners)
+}
+
+function Find-AmericasLauncherDir {
+    param(
+        [string]$ExplicitDir,
+        [string]$AppDataDir,
+        [switch]$NoDialog
+    )
+
+    if ($ExplicitDir) {
+        if (Test-IsAmericasLauncherDir $ExplicitDir) {
+            return (Resolve-Path $ExplicitDir).Path
+        }
+        throw "Folder AmericasLauncher tidak valid: $ExplicitDir (tidak ada AmericasLauncher.exe atau Data\runners.json)"
+    }
+
+    $candidates = New-Object System.Collections.Generic.List[string]
+
+    # 1. Dari config.json GameFolder parent (contoh: D:\...\Grand Theft Auto VI\_game -> parent)
+    $cfgPath = Join-Path $AppDataDir 'config.json'
+    if (Test-Path $cfgPath) {
+        try {
+            $cfg = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($cfg.GameFolder) {
+                $candidates.Add((Split-Path -Parent $cfg.GameFolder))
+                $candidates.Add($cfg.GameFolder)
+            }
+        } catch { }
+    }
+
+    # 2. Dari proses AmericasLauncher yang sedang berjalan
+    try {
+        $procs = Get-Process -Name 'AmericasLauncher' -ErrorAction SilentlyContinue
+        foreach ($p in $procs) {
+            if ($p.Path) {
+                $candidates.Add((Split-Path -Parent $p.Path))
+            }
+        }
+    } catch { }
+
+    # 3. Dari folder kerja / induk skrip saat ini
+    $cur = $PSScriptRoot
+    for ($i = 0; $i -lt 5 -and $cur; $i++) {
+        $candidates.Add($cur)
+        $cur = Split-Path -Parent $cur
+    }
+
+    # 4. Dari shortcut Desktop & Start Menu (*.lnk)
+    try {
+        $wsh = New-Object -ComObject WScript.Shell
+        $shortcutRoots = @(
+            [Environment]::GetFolderPath('Desktop'),
+            [Environment]::GetFolderPath('CommonDesktopDirectory'),
+            [Environment]::GetFolderPath('StartMenu'),
+            [Environment]::GetFolderPath('CommonStartMenu')
+        ) | Where-Object { $_ -and (Test-Path $_) }
+        foreach ($root in $shortcutRoots) {
+            Get-ChildItem -Path $root -Filter '*.lnk' -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+                try {
+                    $target = $wsh.CreateShortcut($_.FullName).TargetPath
+                    if ($target -and $target -like '*AmericasLauncher*.exe') {
+                        $candidates.Add((Split-Path -Parent $target))
+                    }
+                } catch { }
+            }
+        }
+    } catch { }
+
+    # 5. Lokasi umum di drive C/D/E (maks kedalaman 2)
+    foreach ($root in @('C:\Games', 'D:\', 'E:\', 'C:\Program Files', 'C:\Program Files (x86)')) {
+        if (-not (Test-Path $root)) { continue }
+        Get-ChildItem -Path $root -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+            $candidates.Add($_.FullName)
+            Get-ChildItem -Path $_.FullName -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+                $candidates.Add($_.FullName)
+            }
+        }
+    }
+
+    foreach ($c in ($candidates | Select-Object -Unique)) {
+        if (Test-IsAmericasLauncherDir $c) {
+            return (Resolve-Path $c).Path
+        }
+    }
+
+    if ($NoDialog) {
+        throw 'Folder instalasi AmericasLauncher tidak ditemukan secara otomatis.'
+    }
+
+    # Fallback UI Picker (tidak perlu mengetik path)
+    Add-Type -AssemblyName System.Windows.Forms
+    $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dialog.Description = 'Pilih folder instalasi AmericasLauncher (yang berisi AmericasLauncher.exe dan folder Data)'
+    $dialog.ShowNewFolderButton = $false
+    if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+        $picked = $dialog.SelectedPath
+        if (Test-IsAmericasLauncherDir $picked) {
+            return (Resolve-Path $picked).Path
+        }
+        throw "Folder yang dipilih ($picked) tidak memiliki AmericasLauncher.exe atau Data\runners.json."
+    }
+
+    throw 'Instalasi dibatalkan oleh pengguna.'
+}
+
+function Detect-GpuVendor {
+    $adapters = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue
+    $names = @()
+    foreach ($a in $adapters) {
+        if ($a.Name) { $names += $a.Name }
+    }
+    foreach ($n in $names) {
+        if ($n -match 'NVIDIA|GeForce|RTX|GTX') { return 'nvidia' }
+    }
+    foreach ($n in $names) {
+        if ($n -match 'AMD|Radeon') { return 'amd' }
+    }
+    return 'nvidia'
+}
+
+function Stop-AmericasLauncherIfRunning {
+    param([switch]$AutoClose)
+    $procs = Get-Process -Name 'AmericasLauncher' -ErrorAction SilentlyContinue
+    if (-not $procs) { return }
+    if (-not $AutoClose) {
+        $ans = Read-Host 'AmericasLauncher sedang berjalan. Tutup otomatis agar pengaturan aman disimpan? [Y/n]'
+        if ($ans -and $ans.Trim() -notin @('Y', 'y', 'Yes', 'yes', '')) {
+            throw 'Harap tutup AmericasLauncher terlebih dahulu lalu jalankan installer ini lagi.'
+        }
+    }
+    $procs | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+}
+
+function Write-Utf8NoBomJson {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)]$Object
+    )
+    $parent = Split-Path -Parent $Path
+    if ($parent -and -not (Test-Path $parent)) {
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $json = $Object | ConvertTo-Json -Depth 15
+    [System.IO.File]::WriteAllText($Path, $json, $utf8NoBom)
+}
+
+function Copy-LarpRuntimeSafe {
+    param(
+        [Parameter(Mandatory = $true)][string]$Src,
+        [Parameter(Mandatory = $true)][string]$Dst
+    )
+    foreach ($sub in @('', 'bin', 'data', 'cache', 'logs')) {
+        $dir = if ($sub) { Join-Path $Dst $sub } else { $Dst }
+        if (-not (Test-Path $dir)) {
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        }
+    }
+
+    # Sinkronkan folder bin\ (mempertahankan subdirektori D3D12, dlss, fsr, shader-replace)
+    $srcBin = Join-Path $Src 'bin'
+    $dstBin = Join-Path $Dst 'bin'
+    & robocopy $srcBin $dstBin /E /PURGE /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
+    if ($LASTEXITCODE -gt 7) {
+        throw "Gagal menyalin folder bin\ (robocopy exit code $LASTEXITCODE)"
+    }
+
+    # Salin ulang skrip root yang selalu aman diperbarui
+    foreach ($f in @('configure.cmd', 'series-s.cmd', 'series-x.cmd', 'LICENSE', 'ANTIGRAVITY.md')) {
+        $s = Join-Path $Src $f
+        if (Test-Path $s) {
+            Copy-Item -LiteralPath $s -Destination (Join-Path $Dst $f) -Force
+        }
+    }
+
+    # Jaga opsi/kontrol/save user agar tidak tertimpa bila sudah ada
+    foreach ($f in @('options.ini', 'controls.ini')) {
+        $s = Join-Path $Src $f
+        $d = Join-Path $Dst $f
+        if ((Test-Path $s) -and -not (Test-Path $d)) {
+            Copy-Item -LiteralPath $s -Destination $d
+        }
+    }
+}
+
+function New-EnvItem {
+    param([string]$Name, [string]$Value, [string]$Desc)
+    return [ordered]@{ name = $Name; value = $Value; desc = $Desc }
+}
+
+function New-AntigravityRunnerEntry {
+    param([string]$InstallRoot)
+
+    $cacheDir = Join-Path $InstallRoot 'cache'
+    $dataDir  = Join-Path $InstallRoot 'data'
+    $logsDir  = Join-Path $InstallRoot 'logs'
+    $dlssDir  = Join-Path $InstallRoot 'bin\dlss'
+    $fsrDir   = Join-Path $InstallRoot 'bin\fsr'
+
+    $nvidiaEnv = @(
+        (New-EnvItem 'LARP_FAST_SHADER_MATH' '1' 'Gelombang 3: opt-in scoped float fast-math dengan denylist PR #3251/#1416.'),
+        (New-EnvItem 'LARP_PIPELINE_HOLD_PRIORITY' 'normal' 'Menjalankan compile menu pada P-Core NORMAL priority.'),
+        (New-EnvItem 'LARP_COPY_MEMO' '1' '4-way range CopyMemo untuk State::bind overhead rendah.'),
+        (New-EnvItem 'LARP_DESC_DIRTY_CACHE' '1' '2-way thread-local LayoutCache untuk tablefill.'),
+        (New-EnvItem 'LARP_ADAPTIVE_EVICT' '1' '4-queue S3-FIFO sparse eviction dengan exponential backoff anti-thrashing.'),
+        (New-EnvItem 'LARP_GPU_UPLOAD_RINGS' '1' 'GPU_UPLOAD/ReBAR ring allocation dengan batas aman 64 MiB.'),
+        (New-EnvItem 'LARP_GPU_UPLOAD_BUDGET_MB' '64' 'Batas keras 64 MiB untuk staging ring di GPU 8 GB.'),
+        (New-EnvItem 'LARP_BARRIER_BATCH' '1' 'Deduplikasi dan coalescing enhanced barrier zero-alloc.'),
+        (New-EnvItem 'LARP_PIPELINE_PACK' '1' 'Single memory-mapped pipelines.lib pack untuk loading instan.'),
+        (New-EnvItem 'LARP_VRAM_GOVERNOR' '1' 'VRAM Mip Governor per-jarak agar area dekat tetap tajam tanpa spill.'),
+        (New-EnvItem 'LARP_ASYNC_COMPUTE' '1' 'Mengaktifkan hardware compute queue dengan sanitasi barrier.'),
+        (New-EnvItem 'LARP_RT_BUILD_MODE' 'default' 'Mode build BVH default dengan split static/dynamic.'),
+        (New-EnvItem 'LARP_RT_STATIC_FAST_TRACE' '1' 'Static BLAS -> PREFER_FAST_TRACE; dynamic TLAS/BLAS -> PREFER_FAST_BUILD.'),
+        (New-EnvItem 'LARP_RT_TLAS_FAST_TRACE' '1' 'v0.7 conditional TLAS PREFER_FAST_TRACE untuk efisiensi traversal RT.'),
+        (New-EnvItem 'LARP_CLEAN_RENDER_GRID' '1' 'Snap resolusi 16:9 ke kelipatan 16 yang bersih (#1816 fix).'),
+        (New-EnvItem 'LARP_RR' '0' 'DLSS Ray Reconstruction (set 1 di F10 jika ingin aktif).'),
+        (New-EnvItem 'LARP_SETTLE_AT_PRESENT' '0' 'Proteksi #2811+#2187 aktif permanen tanpa memperlambat frame.'),
+        (New-EnvItem 'LARP_NVIDIA_SHADOW_REPLACE' 'auto' 'Menggunakan shader bayangan teroptimasi -O3 untuk NVIDIA.'),
+        (New-EnvItem 'LARP_DESCRIPTOR_STRIPES' '1' 'Hashed descriptor lock striping (#1064) untuk kota padat.'),
+        (New-EnvItem 'LARP_KEEP_WORLD_LOAD' '1' 'Menahan pipeline world-load populer agar bebas hitch.'),
+        (New-EnvItem 'LARP_TEXTURE_AT_CACHE' '1' 'Per-thread texture_at lookup cache (#1279).'),
+        (New-EnvItem 'LARP_SHARPENING' 'off' 'Sharpening off default agar tepi malam bebas halo.'),
+        (New-EnvItem 'LARP_RESOLUTION' '1080p' 'Resolusi output 1920x1080.'),
+        (New-EnvItem 'LARP_UPSCALER' 'dlss' 'Menggunakan NVIDIA DLSS.'),
+        (New-EnvItem 'LARP_UPSCALER_SCALE' 'balanced' 'DLSS Balanced 1024x576 internal (optimal untuk 8 GB VRAM).'),
+        (New-EnvItem 'LARP_FRAME_GENERATION' '2x' 'DLSS Frame Generation 2x.'),
+        (New-EnvItem 'LARP_FRAME_GENERATOR' 'dlss' 'Generator frame NVIDIA DLSS.'),
+        (New-EnvItem 'LARP_REFLEX' 'boost' 'NVIDIA Reflex + Boost untuk respons input & kestabilan clock.'),
+        (New-EnvItem 'LARP_TEXTURE_DETAIL' '1' 'Tekstur 1 level down untuk menghindari Shared RAM spill di 8 GB VRAM.'),
+        (New-EnvItem 'LARP_FG_HUDLESS' '0' 'Hemat VRAM saat Frame Generation aktif.'),
+        (New-EnvItem 'LARP_PIPELINE_WAIT_MS' '8' 'Batas tunggu kompilasi per frame maksimal 8 ms.'),
+        (New-EnvItem 'LARP_FRAME_RATE' '60' 'Target frame rate dasar 60 FPS.'),
+        (New-EnvItem 'LARP_CONTROLS' 'auto' 'Otomatis mendeteksi Mouse & Keyboard atau Gamepad.'),
+        (New-EnvItem 'LARP_KEYBOARD_DRIVING' '1' 'Kontrol menyetir gaya PC (W/S/Shift/Ctrl).'),
+        (New-EnvItem 'LARP_VEHICLE_AUTO_CENTER' 'auto' 'Kamera bebas selama jeda 4.5s sebelum auto-center (F8 untuk ubah).'),
+        (New-EnvItem 'LARP_VEHICLE_AUTO_CENTER_DELAY' '4.5' 'Jeda kamera 4.5 detik di kendaraan dan jalan kaki.'),
+        (New-EnvItem 'LARP_PROMPTS' 'auto' 'Menyesuaikan ikon tombol Keyboard atau Controller secara otomatis.'),
+        (New-EnvItem 'LARP_DS_TRIGGERS' '1' 'Adaptive trigger DualSense bila controller PlayStation tersambung.'),
+        (New-EnvItem 'LARP_CACHE_DIR' $cacheDir 'Folder cache shader & pipelines.lib terisolasi.'),
+        (New-EnvItem 'LARP_DATA_DIR' $dataDir 'Folder save game & settings.ini terisolasi.'),
+        (New-EnvItem 'LARP_TELEMETRY_DIR' $logsDir 'Folder output telemetry.jsonl & session_summary.json.'),
+        (New-EnvItem 'LARP_DLSS_PATH' $dlssDir 'Folder DLL NVIDIA DLSS & Frame Generation bawaan.'),
+        (New-EnvItem 'LARP_FSR_PATH' $fsrDir 'Folder DLL AMD FSR bawaan.')
+    )
+
+    $amdEnv = @(
+        (New-EnvItem 'LARP_FAST_SHADER_MATH' '1' 'Gelombang 3: opt-in scoped float fast-math dengan denylist PR #3251/#1416.'),
+        (New-EnvItem 'LARP_PIPELINE_HOLD_PRIORITY' 'normal' 'Menjalankan compile menu pada P-Core NORMAL priority.'),
+        (New-EnvItem 'LARP_COPY_MEMO' '1' '4-way range CopyMemo untuk State::bind overhead rendah.'),
+        (New-EnvItem 'LARP_DESC_DIRTY_CACHE' '1' '2-way thread-local LayoutCache untuk tablefill.'),
+        (New-EnvItem 'LARP_ADAPTIVE_EVICT' '1' '4-queue S3-FIFO sparse eviction dengan exponential backoff anti-thrashing.'),
+        (New-EnvItem 'LARP_GPU_UPLOAD_RINGS' '1' 'GPU_UPLOAD/ReBAR ring allocation dengan batas aman 64 MiB.'),
+        (New-EnvItem 'LARP_GPU_UPLOAD_BUDGET_MB' '64' 'Batas keras 64 MiB untuk staging ring di GPU 8 GB.'),
+        (New-EnvItem 'LARP_BARRIER_BATCH' '1' 'Deduplikasi dan coalescing enhanced barrier zero-alloc.'),
+        (New-EnvItem 'LARP_PIPELINE_PACK' '1' 'Single memory-mapped pipelines.lib pack untuk loading instan.'),
+        (New-EnvItem 'LARP_VRAM_GOVERNOR' '1' 'VRAM Mip Governor per-jarak agar area dekat tetap tajam tanpa spill.'),
+        (New-EnvItem 'LARP_ASYNC_COMPUTE' '0' 'Default aman (0) untuk kestabilan driver AMD Radeon.'),
+        (New-EnvItem 'LARP_RT_BUILD_MODE' 'default' 'Mode build BVH default dengan split static/dynamic.'),
+        (New-EnvItem 'LARP_RT_STATIC_FAST_TRACE' '1' 'Static BLAS -> PREFER_FAST_TRACE; dynamic TLAS/BLAS -> PREFER_FAST_BUILD.'),
+        (New-EnvItem 'LARP_CLEAN_RENDER_GRID' '1' 'Snap resolusi 16:9 ke kelipatan 16 yang bersih (#1816 fix).'),
+        (New-EnvItem 'LARP_RR' '0' 'DLSS Ray Reconstruction khusus NVIDIA; tetap 0 di AMD.'),
+        (New-EnvItem 'LARP_SETTLE_AT_PRESENT' '0' 'Proteksi PR #3196/#2187/#3033 aktif tanpa menurunkan FPS.'),
+        (New-EnvItem 'LARP_DESCRIPTOR_STRIPES' '1' 'Hashed descriptor lock striping (#1064).'),
+        (New-EnvItem 'LARP_KEEP_WORLD_LOAD' '1' 'Menahan pipeline world-load populer agar bebas hitch.'),
+        (New-EnvItem 'LARP_TEXTURE_AT_CACHE' '1' 'Per-thread texture_at lookup cache (#1279).'),
+        (New-EnvItem 'LARP_SHARPENING' 'off' 'Sharpening off default agar tepi malam bebas halo.'),
+        (New-EnvItem 'LARP_RESOLUTION' '1080p' 'Resolusi output 1920x1080.'),
+        (New-EnvItem 'LARP_UPSCALER' 'fsr' 'Menggunakan AMD FidelityFX Super Resolution (FSR).'),
+        (New-EnvItem 'LARP_UPSCALER_SCALE' 'balanced' 'FSR Balanced 1024x576 internal (optimal untuk 8 GB VRAM).'),
+        (New-EnvItem 'LARP_FRAME_GENERATION' '2x' 'AMD FSR Frame Generation 2x.'),
+        (New-EnvItem 'LARP_FRAME_GENERATOR' 'fsr' 'Generator frame AMD FSR.'),
+        (New-EnvItem 'LARP_TEXTURE_DETAIL' '1' 'Tekstur 1 level down untuk menghindari Shared RAM spill di 8 GB VRAM.'),
+        (New-EnvItem 'LARP_FG_HUDLESS' '0' 'Hemat VRAM saat Frame Generation aktif.'),
+        (New-EnvItem 'LARP_PIPELINE_WAIT_MS' '8' 'Batas tunggu kompilasi per frame maksimal 8 ms.'),
+        (New-EnvItem 'LARP_FRAME_RATE' '60' 'Target frame rate dasar 60 FPS.'),
+        (New-EnvItem 'LARP_CONTROLS' 'auto' 'Otomatis mendeteksi Mouse & Keyboard atau Gamepad.'),
+        (New-EnvItem 'LARP_KEYBOARD_DRIVING' '1' 'Kontrol menyetir gaya PC (W/S/Shift/Ctrl).'),
+        (New-EnvItem 'LARP_VEHICLE_AUTO_CENTER' 'auto' 'Kamera bebas selama jeda 4.5s sebelum auto-center (F8 untuk ubah).'),
+        (New-EnvItem 'LARP_VEHICLE_AUTO_CENTER_DELAY' '4.5' 'Jeda kamera 4.5 detik di kendaraan dan jalan kaki.'),
+        (New-EnvItem 'LARP_PROMPTS' 'auto' 'Menyesuaikan ikon tombol Keyboard atau Controller secara otomatis.'),
+        (New-EnvItem 'LARP_DS_TRIGGERS' '1' 'Adaptive trigger DualSense bila controller PlayStation tersambung.'),
+        (New-EnvItem 'LARP_CACHE_DIR' $cacheDir 'Folder cache shader & pipelines.lib terisolasi.'),
+        (New-EnvItem 'LARP_DATA_DIR' $dataDir 'Folder save game & settings.ini terisolasi.'),
+        (New-EnvItem 'LARP_TELEMETRY_DIR' $logsDir 'Folder output telemetry.jsonl & session_summary.json.'),
+        (New-EnvItem 'LARP_DLSS_PATH' $dlssDir 'Folder runtime opsional.'),
+        (New-EnvItem 'LARP_FSR_PATH' $fsrDir 'Folder DLL AMD FSR bawaan.')
+    )
+
+    return [ordered]@{
+        id = 'larp-antigravity'
+        name = 'Larp - Antigravity (v0.7)'
+        gitUrl = 'https://github.com/mahmudintaginting2024/larp-antigravity.git'
+        dependencies = @(
+            [ordered]@{
+                name = 'Git'
+                wingetId = 'Git.Git'
+                check = 'command:git'
+            }
+        )
+        buildCommands = @()
+        exe = 'bin\larp.exe'
+        launchArgs = 'run "{gameExe}" --execute'
+        notes = 'Prebuilt Larp - Antigravity v0.7 (Phases 1-3 + Waves 1-3, 8 GB VRAM stability, Foliage Quad-Mask, Two-Tier Prewarm, Conditional TLAS Fast-Trace & 2x compile speedup).'
+        recommended = [ordered]@{
+            nvidia = [ordered]@{
+                summary = 'Preset optimal NVIDIA (RTX 30/40/50 8 GB+): Series S + DLSS Balanced 1080p + 2x FG + Reflex Boost + Two-Tier Prewarm & Foliage Quad-Mask.'
+                args = '--card-budget 6600 --stream-budget 2950'
+                env = $nvidiaEnv
+            }
+            amd = [ordered]@{
+                summary = 'Preset optimal AMD Radeon (RX 6000/7000/9000): Series S + FSR Balanced 1080p + FSR FG + PR #3196/#2187 amdxc64 safety & Two-Tier Prewarm.'
+                args = '--card-budget 6400 --stream-budget 2800'
+                env = $amdEnv
+            }
+        }
+    }
+}
+
+Write-Host '==========================================================' -ForegroundColor Cyan
+Write-Host '  Larp - Antigravity v0.7 -> AmericasLauncher Installer' -ForegroundColor Cyan
+Write-Host '==========================================================' -ForegroundColor Cyan
+Write-Host ''
+
+$resolvedSrc = Resolve-SourceDir -Candidate $SourceDir
+Write-Host "[1/5] Paket sumber       : $resolvedSrc"
+
+$launcherDir = Find-AmericasLauncherDir -ExplicitDir $AmericasLauncherDir -AppDataDir $AppDataLauncherDir -NoDialog:$NonInteractive
+Write-Host "[2/5] AmericasLauncher   : $launcherDir"
+
+Stop-AmericasLauncherIfRunning -AutoClose:$NonInteractive
+
+$gpuVendor = Detect-GpuVendor
+Write-Host "[3/5] GPU terdeteksi     : $($gpuVendor.ToUpper())"
+
+$installRoot = Join-Path $AppDataLauncherDir 'sources\larp-antigravity'
+Write-Host "[4/5] Memasang runtime ke: $installRoot (save & cache aman)..."
+Copy-LarpRuntimeSafe -Src $resolvedSrc -Dst $installRoot
+
+# 1. Perbarui <AmericasLauncher>\Data\runners.json
+$runnersPath = Join-Path $launcherDir 'Data\runners.json'
+if (-not (Test-Path (Join-Path $launcherDir 'Data'))) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $launcherDir 'Data') | Out-Null
+}
+if (Test-Path $runnersPath) {
+    Copy-Item -LiteralPath $runnersPath -Destination "$runnersPath.bak-v07" -Force
+    $existingRunners = @(Get-Content -LiteralPath $runnersPath -Raw -Encoding UTF8 | ConvertFrom-Json)
+} else {
+    $existingRunners = @()
+}
+$filteredRunners = @($existingRunners | Where-Object { $_.id -ne 'larp-antigravity' -and $_.id -ne 'larp-antigravity-v06' })
+$newEntry = New-AntigravityRunnerEntry -InstallRoot $installRoot
+$updatedRunners = $filteredRunners + @($newEntry)
+Write-Utf8NoBomJson -Path $runnersPath -Object $updatedRunners
+
+# 2. Perbarui %LOCALAPPDATA%\AmericasLauncher\config.json
+$cfgPath = Join-Path $AppDataLauncherDir 'config.json'
+if (Test-Path $cfgPath) {
+    Copy-Item -LiteralPath $cfgPath -Destination "$cfgPath.bak-v07" -Force
+    $cfg = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
+} else {
+    $cfg = [pscustomobject]@{}
+}
+
+$defaults = [ordered]@{
+    SelectedRunnerId  = 'larp-antigravity'
+    UseRecommended    = $true
+    SeriesS           = [pscustomobject]@{}
+    ConsoleMode       = [pscustomobject]@{}
+    RunnerGpu         = [pscustomobject]@{}
+    InstalledVersions = [pscustomobject]@{}
+}
+foreach ($k in $defaults.Keys) {
+    if (-not ($cfg.PSObject.Properties[$k])) {
+        $cfg | Add-Member -NotePropertyName $k -NotePropertyValue $defaults[$k]
+    }
+}
+$cfg.SelectedRunnerId = 'larp-antigravity'
+$cfg.UseRecommended = $true
+
+foreach ($pair in @(
+    @('SeriesS', $true),
+    @('ConsoleMode', 's'),
+    @('RunnerGpu', $gpuVendor),
+    @('InstalledVersions', 'v0.7.0')
+)) {
+    $mapObj = $cfg.($pair[0])
+    if ($null -eq $mapObj) {
+        $mapObj = [pscustomobject]@{}
+        $cfg.($pair[0]) = $mapObj
+    }
+    if ($mapObj.PSObject.Properties['larp-antigravity']) {
+        $mapObj.'larp-antigravity' = $pair[1]
+    } else {
+        $mapObj | Add-Member -NotePropertyName 'larp-antigravity' -NotePropertyValue $pair[1]
+    }
+    if ($mapObj.PSObject.Properties['larp-antigravity-v06']) {
+        $mapObj.PSObject.Properties.Remove('larp-antigravity-v06')
+    }
+}
+
+Write-Utf8NoBomJson -Path $cfgPath -Object $cfg
+Write-Host "[5/5] runners.json & config.json berhasil diperbarui!" -ForegroundColor Green
+
+# Cek hint nv-profile non-destruktif untuk pengguna NVIDIA
+if ($gpuVendor -eq 'nvidia') {
+    Write-Host ''
+    Write-Host '[Info NVIDIA] Jika game crash setelah loading (exit -2005270523), jalankan sekali saja di PowerShell Administrator:' -ForegroundColor Yellow
+    Write-Host "  & `"$installRoot\bin\larp.exe`" nv-profile --mb 1024" -ForegroundColor Gray
+}
+
+Write-Host ''
+Write-Host 'SELESAI! Silakan buka AmericasLauncher dan pilih "Larp - Antigravity (v0.7)", lalu klik Launch.' -ForegroundColor Green
