@@ -1,7 +1,7 @@
-{
+﻿{
   "id": "larp-antigravity",
   "name": "Larp - Antigravity (v0.5 / RTX 4060 8 GB)",
-  "gitUrl": "https://github.com/mahmudintaginting2024/larp-antigravity.git",
+  "gitUrl": "https://github.com/Kuda-Gara25/larp-antigravity.git",
   "dependencies": [
     {
       "name": "Git",

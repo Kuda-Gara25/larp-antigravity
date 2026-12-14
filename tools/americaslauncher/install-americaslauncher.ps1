@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
 .SYNOPSIS
     1-Click Helper untuk memasukkan Larp - Antigravity v0.7 ke AmericasLauncher Anda (NVIDIA & AMD).
@@ -359,7 +359,7 @@ function New-AntigravityRunnerEntry {
     return [ordered]@{
         id = 'larp-antigravity'
         name = 'Larp - Antigravity (v0.7)'
-        gitUrl = 'https://github.com/mahmudintaginting2024/larp-antigravity.git'
+        gitUrl = 'https://github.com/Kuda-Gara25/larp-antigravity.git'
         dependencies = @(
             [ordered]@{
                 name = 'Git'

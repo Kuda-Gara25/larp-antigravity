@@ -1,7 +1,7 @@
-{
+﻿{
   "id": "larp-antigravity",
   "name": "Larp - Antigravity (v0.4 / CNF v1.2.4)",
-  "gitUrl": "https://github.com/mahmudintaginting2024/larp-antigravity.git",
+  "gitUrl": "https://github.com/Kuda-Gara25/larp-antigravity.git",
   "dependencies": [
     {
       "name": "Git",
