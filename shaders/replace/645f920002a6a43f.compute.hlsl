@@ -85,16 +85,9 @@ struct SPIRV_Cross_Input
 };
 
 
-// Wave 3.3: Software Wave32 LDS Octahedral 6-bit ray-direction coherence binning
-// (deadlock-free single-wave radix sort using WavePrefixCountBits + GroupMemoryBarrier;
-// < 1.6 KB groupshared -> zero SM occupancy loss on Ada Lovelace 3rd-Gen RT Cores).
-groupshared float4 g_ray_ot[32];  // xyz = origin, w = tmax
-groupshared float3 g_ray_dir[32];
-groupshared uint g_bin_key[32];
-groupshared uint g_bin_src[32];
-groupshared uint4 g_hit_a[32];    // x = flags (bit0 hit, bit1 front), y = asuint(t), z = asuint(bary.x), w = asuint(bary.y)
-groupshared uint3 g_hit_b[32];    // x = geometry, y = instance_index, z = primitive
-
+// Wave 3.3 (v0.8.0): Pure register-only Wave32 Octahedral 6-bit ray-direction coherence sorting
+// via hardware `WaveReadLaneAt` (`shfl.sync.idx.b32`): 0 bytes `groupshared` LDS, 0 memory barriers,
+// and 100% hardware-synchronized warp execution under Ada Lovelace Independent Thread Scheduling.
 uint oct_bin_6bit(float3 d)
 {
     float inv_l1 = rcp(max(abs(d.x) + abs(d.y) + abs(d.z), 1e-6f));
@@ -597,71 +590,88 @@ void comp_main()
                                 uint site1_primitive = 0u;
                                 if ((0.0f <= site1_tmax) && !any(isnan(site1_origin)) && !any(isnan(site1_direction)))
                                 {
-                                    uint active_count = WaveActiveCountBits(true);
-                                    uint my_rank = WavePrefixCountBits(true);
+                                    uint active_mask = WaveActiveBallot(true).x;
+                                    uint active_count = countbits(active_mask);
                                     if (active_count > 1u)
                                     {
-                                        g_ray_ot[my_rank] = float4(site1_origin, site1_tmax);
-                                        g_ray_dir[my_rank] = site1_direction;
-                                        uint key = oct_bin_6bit(site1_direction);
-                                        uint src = my_rank;
-                                        [unroll]
-                                        for (uint bit = 0u; bit < 6u; bit++)
+                                        uint my_lane = WaveGetLaneIndex();
+                                        uint my_rank = WavePrefixCountBits(true);
+                                        uint my_code = (oct_bin_6bit(site1_direction) << 5u) | my_lane;
+                                        uint my_sorted_rank = 0u;
+                                        for (uint m = active_mask; m != 0u; m &= (m - 1u))
                                         {
-                                            bool is_one = ((key >> bit) & 1u) != 0u;
-                                            uint zeros = WaveActiveCountBits(!is_one);
-                                            uint dst = is_one ? (zeros + WavePrefixCountBits(is_one)) : WavePrefixCountBits(!is_one);
-                                            g_bin_key[dst] = key;
-                                            g_bin_src[dst] = src;
-                                            GroupMemoryBarrier();
-                                            uint _ws0 = WaveActiveBallot(true).x;
-                                            uint ridx = my_rank | (_ws0 & 0u);
-                                            key = g_bin_key[ridx];
-                                            src = g_bin_src[ridx];
-                                            GroupMemoryBarrier();
+                                            uint lane = firstbitlow(m);
+                                            uint other_code = WaveReadLaneAt(my_code, lane);
+                                            my_sorted_rank += (other_code < my_code) ? 1u : 0u;
                                         }
-                                        float4 s_ot = g_ray_ot[src];
-                                        float3 s_dir = g_ray_dir[src];
-                                        RayDesc site1_ray = {s_ot.xyz, 0.0f, s_dir, s_ot.w};
+                                        uint src_lane = my_lane;
+                                        uint tracer_lane = my_lane;
+                                        uint r = 0u;
+                                        for (uint m2 = active_mask; m2 != 0u; m2 &= (m2 - 1u), r++)
+                                        {
+                                            uint lane = firstbitlow(m2);
+                                            if (r == my_sorted_rank)
+                                            {
+                                                tracer_lane = lane;
+                                            }
+                                            uint other_sorted = WaveReadLaneAt(my_sorted_rank, lane);
+                                            if (other_sorted == my_rank)
+                                            {
+                                                src_lane = lane;
+                                            }
+                                        }
+                                        float3 s_orig = float3(
+                                            WaveReadLaneAt(site1_origin.x, src_lane),
+                                            WaveReadLaneAt(site1_origin.y, src_lane),
+                                            WaveReadLaneAt(site1_origin.z, src_lane)
+                                        );
+                                        float3 s_dir = float3(
+                                            WaveReadLaneAt(site1_direction.x, src_lane),
+                                            WaveReadLaneAt(site1_direction.y, src_lane),
+                                            WaveReadLaneAt(site1_direction.z, src_lane)
+                                        );
+                                        float s_tmax = WaveReadLaneAt(site1_tmax, src_lane);
+                                        RayDesc site1_ray = {s_orig, 0.0f, s_dir, s_tmax};
                                         RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site1_q;
                                         site1_q.TraceRayInline(scene0, 17u, 192u, site1_ray);
                                         while (site1_q.Proceed())
                                         {
                                         }
                                         bool s_hit = site1_q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-                                        uint4 ha = uint4(0u, 0u, 0u, 0u);
-                                        uint3 hb = uint3(0u, 0u, 0u);
+                                        uint ha_flags = 0u;
+                                        float ha_t = 0.0f;
+                                        float ha_bx = 0.0f;
+                                        float ha_by = 0.0f;
+                                        uint hb_geom = 0u;
+                                        uint hb_inst = 0u;
+                                        uint hb_prim = 0u;
                                         if (s_hit)
                                         {
                                             float2 sb = site1_q.CommittedTriangleBarycentrics();
-                                            ha = uint4(
-                                                1u | (site1_q.CommittedTriangleFrontFace() ? 2u : 0u),
-                                                asuint(site1_q.CommittedRayT()),
-                                                asuint(sb.x),
-                                                asuint(sb.y)
-                                            );
-                                            hb = uint3(
-                                                site1_q.CommittedGeometryIndex(),
-                                                site1_q.CommittedInstanceIndex(),
-                                                site1_q.CommittedPrimitiveIndex()
-                                            );
+                                            ha_flags = 1u | (site1_q.CommittedTriangleFrontFace() ? 2u : 0u);
+                                            ha_t = site1_q.CommittedRayT();
+                                            ha_bx = sb.x;
+                                            ha_by = sb.y;
+                                            hb_geom = site1_q.CommittedGeometryIndex();
+                                            hb_inst = site1_q.CommittedInstanceIndex();
+                                            hb_prim = site1_q.CommittedPrimitiveIndex();
                                         }
-                                        g_hit_a[src] = ha;
-                                        g_hit_b[src] = hb;
-                                        GroupMemoryBarrier();
-                                        uint _ws1 = WaveActiveBallot(true).x;
-                                        uint midx = my_rank | (_ws1 & 0u);
-                                        uint4 my_a = g_hit_a[midx];
-                                        uint3 my_b = g_hit_b[midx];
-                                        site1_hit = (my_a.x & 1u) != 0u;
+                                        uint my_flags = WaveReadLaneAt(ha_flags, tracer_lane);
+                                        float my_t = WaveReadLaneAt(ha_t, tracer_lane);
+                                        float my_bx = WaveReadLaneAt(ha_bx, tracer_lane);
+                                        float my_by = WaveReadLaneAt(ha_by, tracer_lane);
+                                        uint my_geom = WaveReadLaneAt(hb_geom, tracer_lane);
+                                        uint my_inst = WaveReadLaneAt(hb_inst, tracer_lane);
+                                        uint my_prim = WaveReadLaneAt(hb_prim, tracer_lane);
+                                        site1_hit = (my_flags & 1u) != 0u;
                                         if (site1_hit)
                                         {
-                                            site1_front = (my_a.x & 2u) != 0u;
-                                            site1_t = asfloat(my_a.y);
-                                            site1_bary = float2(asfloat(my_a.z), asfloat(my_a.w));
-                                            site1_geometry = my_b.x;
-                                            site1_instance_index = my_b.y;
-                                            site1_primitive = my_b.z;
+                                            site1_front = (my_flags & 2u) != 0u;
+                                            site1_t = my_t;
+                                            site1_bary = float2(my_bx, my_by);
+                                            site1_geometry = my_geom;
+                                            site1_instance_index = my_inst;
+                                            site1_primitive = my_prim;
                                         }
                                     }
                                     else

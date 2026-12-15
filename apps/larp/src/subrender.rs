@@ -625,12 +625,18 @@ fn env_async_compute_requested(raw: Option<&str>) -> bool {
 }
 
 /// Pure decision helper for the number of recording threads to patch in (`None`
-/// keeps the title's built-in 5 recording threads so True Async Compute stays
-/// enabled and `1 render + 5 workers = 6` map 1:1 onto 6 physical P-Cores).
+/// keeps the title's built-in 5 recording threads).
+///
+/// v0.8.0-rc2 hotfix: with the env unset the layer patches in `most` (8) threads
+/// again, as up to v0.8.0-g1. Keeping 5 leaves the title's async compute switch
+/// on, so host queue `COMPUTE` records true `D3D12_COMMAND_LIST_TYPE_COMPUTE`
+/// lists; several layer paths still record graphics-only legacy barrier states
+/// into them and `Close` fails with `E_FAIL` (0x80004005) once the world loads.
+/// True Async Compute is opt-in only: `LARP_SUBRENDER_WORKERS=5`.
 fn choose_workers(
     env_val: Option<&str>,
-    async_asked: bool,
-    fast_pcores: Option<usize>,
+    _async_asked: bool,
+    _fast_pcores: Option<usize>,
     most: usize,
 ) -> Option<usize> {
     if let Some(text) = env_val.map(str::trim).filter(|s| !s.is_empty()) {
@@ -645,15 +651,11 @@ fn choose_workers(
             }
         };
     }
-    if async_asked || fast_pcores.is_some_and(|n| n <= 6) {
-        return None;
-    }
     (most > BUILT).then_some(most)
 }
 
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else smart auto-selection (5 when
-/// `LARP_ASYNC_COMPUTE=1` or physical P-Cores `<= 6`, else `most`).
+/// `LARP_SUBRENDER_WORKERS` asks for, else `most` (see [`choose_workers`]).
 fn asked(most: usize) -> Option<usize> {
     let env_val = std::env::var("LARP_SUBRENDER_WORKERS").ok();
     let async_asked = env_async_compute_requested(std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref());
@@ -837,20 +839,17 @@ mod tests {
 
     #[test]
     fn smart_worker_selection_keeps_five_for_six_pcore_or_async_compute_and_eight_for_large_desktop() {
-        // Explicit user overrides always win.
+        // Explicit user overrides always win (LARP_SUBRENDER_WORKERS=5 opts into True Async Compute).
         assert_eq!(choose_workers(Some("5"), false, Some(12), 8), None);
         assert_eq!(choose_workers(Some("8"), true, Some(6), 8), Some(8));
         assert_eq!(choose_workers(Some("6"), true, Some(6), 8), Some(6));
         assert_eq!(choose_workers(Some("99"), false, Some(12), 8), None);
 
-        // Unset env: 6 P-Core hybrid laptop (i7-12650H) keeps 5 workers -> True Async Compute stays ON.
-        assert_eq!(choose_workers(None, false, Some(6), 8), None);
-        assert_eq!(choose_workers(None, true, Some(6), 8), None);
-
-        // Unset env: explicit LARP_ASYNC_COMPUTE=1 on 8+ P-Core CPU also keeps 5 workers so async compute works.
-        assert_eq!(choose_workers(None, true, Some(8), 8), None);
-
-        // Unset env: >=8 P-Core desktop without LARP_ASYNC_COMPUTE keeps 8 workers.
+        // Unset env: defaults safely to `most` (8) across all CPUs so title async compute stays off
+        // unless opted in explicitly with LARP_SUBRENDER_WORKERS=5 (v0.8.0 stability hotfix).
+        assert_eq!(choose_workers(None, false, Some(6), 8), Some(8));
+        assert_eq!(choose_workers(None, true, Some(6), 8), Some(8));
+        assert_eq!(choose_workers(None, true, Some(8), 8), Some(8));
         assert_eq!(choose_workers(None, false, Some(8), 8), Some(8));
         assert_eq!(choose_workers(None, false, None, 8), Some(8));
 

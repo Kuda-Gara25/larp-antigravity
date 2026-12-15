@@ -593,6 +593,7 @@ mod tests {
     fn async_compute_queue_and_barrier_sanitization_on_hardware() {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
         use windows::core::Interface;
 
         let mut device: Option<ID3D12Device> = None;
@@ -622,11 +623,13 @@ mod tests {
                 .expect("compute list");
         let list7: ID3D12GraphicsCommandList7 = list.cast().expect("list7");
 
-        // Record a sanitized enhanced global barrier on the hardware compute list.
+        // Record sanitized enhanced global barriers (including DRAW | NON_PIXEL_SHADING | STREAM_OUTPUT)
+        // plus sanitized legacy buffer ResourceBarrier transitions (`card_constants_at` / `prelude`)
+        // on the hardware compute list and verify `Close()` succeeds without `0x80004005`.
         let mut g = D3D12_GLOBAL_BARRIER {
-            SyncBefore: D3D12_BARRIER_SYNC(crate::barriers::sanitize_compute_sync(0x10 | 0x40) as i32),
+            SyncBefore: D3D12_BARRIER_SYNC(crate::barriers::sanitize_compute_sync(0x2 | 0x10 | 0x40 | 0x2000) as i32),
             SyncAfter: D3D12_BARRIER_SYNC(crate::barriers::sanitize_compute_sync(0x80) as i32),
-            AccessBefore: D3D12_BARRIER_ACCESS(crate::barriers::sanitize_compute_access(0x8 | 0x10) as i32),
+            AccessBefore: D3D12_BARRIER_ACCESS(crate::barriers::sanitize_compute_access(0x8 | 0x10 | 0x100) as i32),
             AccessAfter: D3D12_BARRIER_ACCESS(crate::barriers::sanitize_compute_access(0x80) as i32),
         };
         let group = D3D12_BARRIER_GROUP {
@@ -634,8 +637,43 @@ mod tests {
             NumBarriers: 1,
             Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &mut g },
         };
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let buf_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buf: Option<ID3D12Resource> = None;
+        unsafe {
+            dev.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &buf_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buf,
+            )
+        }
+        .expect("create default buffer");
+        let buf = buf.expect("buffer resource");
+        let compute_read = D3D12_RESOURCE_STATES(
+            crate::barriers::sanitize_compute_legacy_state(D3D12_RESOURCE_STATE_GENERIC_READ.0 as u32) as i32,
+        );
+        let compute_consts =
+            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         unsafe {
             list7.Barrier(&[group]);
+            list.ResourceBarrier(&[crate::host::transition(&buf, D3D12_RESOURCE_STATE_COPY_DEST, compute_read)]);
+            list.ResourceBarrier(&[crate::host::transition(&buf, compute_read, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.ResourceBarrier(&[crate::host::transition(&buf, D3D12_RESOURCE_STATE_COPY_DEST, compute_consts)]);
             list.Close().expect("close compute list");
         }
 

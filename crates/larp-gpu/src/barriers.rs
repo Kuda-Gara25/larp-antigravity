@@ -1026,14 +1026,27 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
 }
 
 /// Graphics-only D3D12 enhanced barrier sync bits illegal on `COMPUTE` lists:
-/// INDEX_INPUT (0x4), VERTEX_SHADING (0x8), PIXEL_SHADING (0x10),
-/// DEPTH_STENCIL (0x20), RENDER_TARGET (0x40), RESOLVE (0x400), ALL_SHADING (0x1000).
-const GRAPHICS_ONLY_SYNC: u32 = 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x400 | 0x1000;
+/// DRAW (0x2), INDEX_INPUT (0x4), VERTEX_SHADING (0x8), PIXEL_SHADING (0x10),
+/// DEPTH_STENCIL (0x20), RENDER_TARGET (0x40), RESOLVE (0x400),
+/// ALL_SHADING (0x1000), NON_PIXEL_SHADING (0x2000).
+const GRAPHICS_ONLY_SYNC: u32 = 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x400 | 0x1000 | 0x2000;
 /// Graphics-only D3D12 enhanced barrier access bits illegal on `COMPUTE` lists:
 /// VERTEX_BUFFER (0x1), INDEX_BUFFER (0x4), RENDER_TARGET (0x8),
-/// DEPTH_STENCIL_WRITE (0x20), DEPTH_STENCIL_READ (0x40),
+/// DEPTH_STENCIL_WRITE (0x20), DEPTH_STENCIL_READ (0x40), STREAM_OUTPUT (0x100),
 /// RESOLVE_DEST (0x1000), RESOLVE_SOURCE (0x2000), SHADING_RATE_SOURCE (0x10000).
-const GRAPHICS_ONLY_ACCESS: u32 = 0x1 | 0x4 | 0x8 | 0x20 | 0x40 | 0x1000 | 0x2000 | 0x10000;
+const GRAPHICS_ONLY_ACCESS: u32 = 0x1 | 0x4 | 0x8 | 0x20 | 0x40 | 0x100 | 0x1000 | 0x2000 | 0x10000;
+/// Graphics-only legacy `D3D12_RESOURCE_STATES` bits illegal on `COMPUTE` lists:
+/// INDEX_BUFFER (0x2), RENDER_TARGET (0x4), DEPTH_WRITE (0x10), DEPTH_READ (0x20),
+/// PIXEL_SHADER_RESOURCE (0x80), STREAM_OUT (0x100), RESOLVE_DEST (0x1000),
+/// RESOLVE_SOURCE (0x2000), SHADING_RATE_SOURCE (0x100_0000).
+const GRAPHICS_ONLY_LEGACY_STATES: u32 = 0x2 | 0x4 | 0x10 | 0x20 | 0x80 | 0x100 | 0x1000 | 0x2000 | 0x100_0000;
+
+/// Sanitizes a legacy `D3D12_RESOURCE_STATES` bitmask so it is valid on
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` (e.g. stripping `PIXEL_SHADER_RESOURCE`
+/// and `INDEX_BUFFER` from `GENERIC_READ` or `card_constants_at` transitions).
+pub(crate) fn sanitize_compute_legacy_state(state: u32) -> u32 {
+    state & !GRAPHICS_ONLY_LEGACY_STATES
+}
 
 /// Sanitizes a barrier sync bitmask so it is valid on `D3D12_COMMAND_LIST_TYPE_COMPUTE`.
 pub(crate) fn sanitize_compute_sync(sync: u32) -> u32 {
@@ -1877,5 +1890,27 @@ mod wave1_barrier_tests {
         let mut sep = vec![ds, sr];
         assert_eq!(coalesce_globals(&mut sep), 0);
         assert_eq!(sep, vec![ds, sr]);
+    }
+
+    #[test]
+    fn compute_barrier_sanitizers_strip_all_graphics_only_sync_access_and_legacy_states() {
+        // DRAW (0x2) and NON_PIXEL_SHADING (0x2000) are graphics-only -> fall back to COMPUTE_SHADING (0x80).
+        assert_eq!(sanitize_compute_sync(0x2), SYNC_COMPUTE_SHADING);
+        assert_eq!(sanitize_compute_sync(0x2000), SYNC_COMPUTE_SHADING);
+        assert_eq!(sanitize_compute_sync(0x2 | 0x2000 | SYNC_COPY), SYNC_COPY);
+        assert_eq!(sanitize_compute_sync(SYNC_ALL), SYNC_ALL);
+        assert_eq!(sanitize_compute_sync(SYNC_NONE), SYNC_NONE);
+
+        // STREAM_OUTPUT (0x100) + RENDER_TARGET (0x8) stripped; UAV (0x10) preserved.
+        assert_eq!(sanitize_compute_access(0x100 | 0x8 | ACCESS_UNORDERED_ACCESS), ACCESS_UNORDERED_ACCESS);
+
+        // Legacy GENERIC_READ (0x1 | 0x2 | 0x40 | 0x80 | 0x200 | 0x800) strips INDEX_BUFFER (0x2) and PIXEL_SHADER_RESOURCE (0x80).
+        let generic_read = 0x1 | 0x2 | 0x40 | 0x80 | 0x200 | 0x800;
+        let compute_read = sanitize_compute_legacy_state(generic_read);
+        assert_eq!(compute_read, 0x1 | 0x40 | 0x200 | 0x800);
+        assert_eq!(compute_read & (0x2 | 0x80), 0);
+
+        // PIXEL_SHADER_RESOURCE / RENDER_TARGET / DEPTH_WRITE / SHADING_RATE_SOURCE -> 0 (COMMON).
+        assert_eq!(sanitize_compute_legacy_state(0x80 | 0x4 | 0x10 | 0x20 | 0x100_0000), 0);
     }
 }
