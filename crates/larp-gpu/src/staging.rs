@@ -341,6 +341,17 @@ impl Staging {
         }
     }
 
+    /// Cancels `count` arena cuts that were superseded before submission (never
+    /// submitted to the copy queue): decrements `waiting` immediately so the
+    /// arena never leaks pending cuts.
+    pub(crate) fn discard(&mut self, arena: Option<usize>, count: u32) {
+        if let Some(i) = arena
+            && let Some(a) = self.arenas.get_mut(i).and_then(Option::as_mut)
+        {
+            a.usage.waiting = a.usage.waiting.saturating_sub(count);
+        }
+    }
+
     /// Takes spare arenas no upload has used for a while. Keep the current
     /// arena ready for the next cut, and retain up to `LARP_STAGING_KEEP_UPLOAD_MB`
     /// of system-RAM `UPLOAD` arenas warm (never applying the warm floor to VRAM

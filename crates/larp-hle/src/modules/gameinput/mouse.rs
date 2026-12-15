@@ -81,6 +81,11 @@ static LMB_MELEE: AtomicBool = AtomicBool::new(false);
 /// `ads_sensitivity` / `LARP_ADS_SENS` (1.0 by default: no change): the look
 /// sensitivity multiplier while aiming a weapon on foot (stick and direct camera).
 static ADS_SENS_BITS: AtomicU32 = AtomicU32::new(0);
+/// `sniper_scope_sensitivity` / `LARP_SNIPER_SCOPE_SENS` (0.5 by default: half
+/// sensitivity): extra look sensitivity multiplier applied ONLY while aiming a
+/// sniper rifle through its optical scope (armed aiming on foot at narrow FOV).
+const DEFAULT_SNIPER_SCOPE_SENS: f32 = 0.5;
+static SNIPER_SCOPE_SENS_BITS: AtomicU32 = AtomicU32::new(0);
 /// Aiming a weapon on foot now (set by `mnk_pad`).
 static ARMED_AIMING: AtomicBool = AtomicBool::new(false);
 /// `walk_scale` / `LARP_WALK_SCALE`: the left stick's length while the walk key is held.
@@ -1106,6 +1111,13 @@ fn store() -> &'static Mutex<LiveStore> {
             .or_else(|| env_f32("LARP_ADS_SENS"))
             .unwrap_or(1.0)
             .clamp(0.1, 2.0);
+        let sniper_scope_sens = custom
+            .get("sniper_scope_sensitivity")
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .or_else(|| env_f32("LARP_SNIPER_SCOPE_SENS"))
+            .unwrap_or(DEFAULT_SNIPER_SCOPE_SENS)
+            .clamp(0.1, 2.0);
         let walk_scale = custom
             .get("walk_scale")
             .and_then(|v| v.parse::<f32>().ok())
@@ -1136,13 +1148,15 @@ fn store() -> &'static Mutex<LiveStore> {
         DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
         LMB_MELEE.store(lmb_melee, Ordering::Relaxed);
         ADS_SENS_BITS.store(ads_sens.to_bits(), Ordering::Relaxed);
+        SNIPER_SCOPE_SENS_BITS.store(sniper_scope_sens.to_bits(), Ordering::Relaxed);
         WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
 
         let bindings = Arc::new(build_bindings(&custom));
-        if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() {
+        if lmb_melee || ads_sens != 1.0 || sniper_scope_sens != 1.0 || !bindings.walk_vks.is_empty() {
             tracing::info!(
                 lmb_melee,
                 ads_sensitivity = ads_sens,
+                sniper_scope_sensitivity = sniper_scope_sens,
                 walk_keys = ?bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect::<Vec<_>>(),
                 walk_scale,
                 "mouse & keyboard extras on"
@@ -1796,6 +1810,7 @@ fn default_controls_ini_text(keyboard_driving: bool) -> String {
         "# Mouse & Keyboard controls for larp (editable live via F10 -> Controls)".to_owned(),
         "enabled = 1".to_owned(),
         "sensitivity = 1.00".to_owned(),
+        "sniper_scope_sensitivity = 0.50".to_owned(),
         "invert_y = 0".to_owned(),
         "wheel_invert = 0".to_owned(),
         "vehicle_auto_center = 1".to_owned(),
@@ -1953,11 +1968,29 @@ fn ads_multiplier() -> f32 {
     }
 }
 
-/// Whether the weapon-aware extras (`lmb_melee`, `ads_sensitivity`) want the
-/// equipped weapon read (`crate::vehicle::install`).
+/// Extra sensitivity multiplier applied while aiming a sniper rifle through its
+/// optical scope (`controls.ini` `sniper_scope_sensitivity`, `LARP_SNIPER_SCOPE_SENS`;
+/// `0.5` by default).
+pub fn sniper_scope_multiplier() -> f32 {
+    match SNIPER_SCOPE_SENS_BITS.load(Ordering::Relaxed) {
+        0 => DEFAULT_SNIPER_SCOPE_SENS,
+        bits => f32::from_bits(bits).clamp(0.1, 2.0),
+    }
+}
+
+/// Whether the player is currently aiming an equipped weapon on foot (not unarmed,
+/// not in a vehicle, and not in the radial wheel).
+pub fn is_armed_aiming() -> bool {
+    ARMED_AIMING.load(Ordering::Relaxed)
+}
+
+/// Whether the weapon-aware extras (`lmb_melee`, `ads_sensitivity`,
+/// `sniper_scope_sensitivity`) want the equipped weapon read (`crate::vehicle::install`).
 pub fn weapon_read_wanted() -> bool {
     let _ = load_config();
-    LMB_MELEE.load(Ordering::Relaxed) || ads_multiplier() != 1.0
+    LMB_MELEE.load(Ordering::Relaxed)
+        || ads_multiplier() != 1.0
+        || sniper_scope_multiplier() != 1.0
 }
 
 /// On foot and unarmed, LMB also presses X (melee) when `lmb_melee` is on.
@@ -2482,6 +2515,7 @@ fn eval_buttons(
     keys: &[KeyState],
     mb: u32,
     driving: bool,
+    wheel_open: bool,
     cinematic: bool,
     direct_active: bool,
 ) -> u32 {
@@ -2493,17 +2527,37 @@ fn eval_buttons(
     // enables/disables Auto Drive as prompted on screen.
     let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
     let handbrake_active = driving && !cinematic && cfg.handbrake_vk != 0;
+    // While the Weapon / Equipment radial wheel is open (or LB / Tab is actively
+    // held to open it), let `Q` (bound to `cover = Q` -> RIGHT_SHOULDER / RB)
+    // switch the wheel between Weapons and Items instead of being hijacked by
+    // the vehicle radio/indicator key (`radio_wheel = Q` -> D-pad Left).
+    let mb_x1_is_lb = (mb & MB_X1 != 0)
+        && !cfg.buttons.iter().any(|&(k, _)| k == 0x05)
+        && !cfg.focus_vks.contains(&0x05)
+        && !(handbrake_active && cfg.handbrake_vk == 0x05)
+        && !(direct_active && cfg.right_stick_mouse_vk == 0x05)
+        && cfg.left_trigger_vk != 0x05
+        && cfg.right_trigger_vk != 0x05
+        && !cfg.walk_vks.contains(&0x05)
+        && !cfg.left_drag_vks.contains(&0x05)
+        && !cfg.right_drag_vks.contains(&0x05);
+    let lb_held = cfg
+        .buttons
+        .iter()
+        .any(|&(vk, bit)| bit == LEFT_SHOULDER && bound_vk_held(keys, mb, vk))
+        || mb_x1_is_lb;
+    let radial_open = wheel_open || lb_held;
+    let radio_override = in_vehicle && !radial_open;
     let mut buttons = cfg
         .buttons
         .iter()
         .filter(|&&(vk, _)| {
             !(driving && lean_key(vk))
                 && !(handbrake_active && vk == cfg.handbrake_vk)
-                // Horn / radio keys do that, not their on-foot action, at the wheel.
-                && !(in_vehicle
-                    && (cfg.horn_vks.contains(&vk)
-                        || cfg.radio_vks.contains(&vk)
-                        || cfg.headlights_vks.contains(&vk)))
+                // Horn / radio / headlights keys do that, not their on-foot action, at the wheel,
+                // except radio yields back to RB while the weapon wheel is open.
+                && !(in_vehicle && (cfg.horn_vks.contains(&vk) || cfg.headlights_vks.contains(&vk)))
+                && !(radio_override && cfg.radio_vks.contains(&vk))
                 && bound_vk_held(keys, mb, vk)
         })
         .fold(0u32, |all, &(_, bit)| all | bit);
@@ -2511,8 +2565,9 @@ fn eval_buttons(
         if any_bound_vk_held(keys, mb, &cfg.horn_vks) {
             buttons |= LEFT_STICK;
         }
-        // D-pad Left is radio on foot and the indicator / vehicle menu at the wheel.
-        if any_bound_vk_held(keys, mb, &cfg.radio_vks) {
+        // D-pad Left is radio on foot and the indicator / vehicle menu at the wheel,
+        // unless the radial weapon wheel is open (where Q switches Weapons <-> Items via RB).
+        if radio_override && any_bound_vk_held(keys, mb, &cfg.radio_vks) {
             buttons |= LEFT;
         }
         if any_bound_vk_held(keys, mb, &cfg.headlights_vks) {
@@ -2537,10 +2592,8 @@ fn eval_buttons(
             || cfg.walk_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
-            || (in_vehicle
-                && (cfg.horn_vks.contains(&vk)
-                    || cfg.radio_vks.contains(&vk)
-                    || cfg.headlights_vks.contains(&vk)))
+            || (in_vehicle && (cfg.horn_vks.contains(&vk) || cfg.headlights_vks.contains(&vk)))
+            || (radio_override && cfg.radio_vks.contains(&vk))
     };
     if mb & MB_MIDDLE != 0 && !mouse_claimed(0x04) {
         buttons |= RIGHT_STICK;
@@ -2666,7 +2719,7 @@ fn eval_flight_buttons(cfg: &Bindings, keys: &[KeyState], mb: u32, direct_active
         }
     }
     free.walk_vks.clear();
-    eval_buttons(&free, keys, mb_free, false, false, direct_active)
+    eval_buttons(&free, keys, mb_free, false, false, false, direct_active)
 }
 
 /// The pilot's-seat keys on the pad the game's aircraft read (RT / LT throttle
@@ -2774,7 +2827,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
-        eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
+        eval_buttons(&cfg, keys, mb, driving, wheel_open, cinematic, direct_active)
     };
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
@@ -2847,9 +2900,11 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         right_trigger = 1.0;
     }
 
-    // Weapon-aware extras (off unless asked): unarmed LMB melee, and the
-    // aiming sensitivity. The weapon is read only when one of them is on.
-    let weapon_extras = LMB_MELEE.load(Ordering::Relaxed) || ads_multiplier() != 1.0;
+    // Weapon-aware extras: unarmed LMB melee, ADS sensitivity, and sniper scope
+    // sensitivity. The weapon is read whenever any of them is active.
+    let weapon_extras = LMB_MELEE.load(Ordering::Relaxed)
+        || ads_multiplier() != 1.0
+        || sniper_scope_multiplier() != 1.0;
     let on_foot = weapon_extras && crate::vehicle::seat() == crate::vehicle::Seat::None;
     let unarmed = if weapon_extras && on_foot { crate::vehicle::is_unarmed() } else { None };
     apply_lmb_melee(on_foot, wheel_open, mb, LMB_MELEE.load(Ordering::Relaxed), unarmed, &mut buttons);
@@ -2860,7 +2915,12 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
     let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
-    let sens = camera_look_sensitivity();
+    let scope_mult = if crate::mousehook::sniper_scope_currently_active() {
+        sniper_scope_multiplier()
+    } else {
+        1.0
+    };
+    let sens = (camera_look_sensitivity() * scope_mult).max(0.01);
     let invert_y = INVERT_Y.load(Ordering::Relaxed);
     let (left_drag, right_drag) = {
         let mut d = DRAG.lock().unwrap_or_else(|e| e.into_inner());
@@ -3114,21 +3174,42 @@ mod tests {
         b.horn_vks = vec![b'G'];
         b.radio_vks = vec![b'Q'];
         // On foot: Q is cover (RB), G does nothing.
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, false, false, false), RIGHT_SHOULDER);
-        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, false, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, false, false, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, false, false, false, false), 0);
         // Driving: G is the horn (LS), Q is D-pad Left (radio / vehicle menu), not cover (RB).
-        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false), LEFT_STICK);
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
+        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false, false), LEFT_STICK);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false, false), LEFT);
         b.headlights_vks = vec![b'H'];
         // On foot H does nothing; driving, H is headlights (B).
-        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, false, false, false), 0);
-        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), B);
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, false, false, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false, false), B);
+    }
+
+    #[test]
+    fn driving_radio_key_q_yields_to_right_shoulder_when_weapon_wheel_is_open() {
+        let b = build_bindings(&preset_entries(Profile::Classic));
+        // Driving normally: Q triggers D-pad Left (radio / vehicle menu), NOT RB.
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false, false), LEFT);
+        // Driving while holding TAB (LEFT_SHOULDER / weapon wheel): Q sends RIGHT_SHOULDER (RB)
+        // to switch Weapons <-> Items even before the 8 ms HUD wheel_open poll flips.
+        assert_eq!(
+            eval_buttons(&b, &[ks(0x09), ks(b'Q')], 0, true, false, false, false),
+            LEFT_SHOULDER | RIGHT_SHOULDER,
+        );
+        // Driving with HUD wheel_open == true: Q sends RIGHT_SHOULDER (RB), NOT D-pad Left.
+        assert_eq!(
+            eval_buttons(&b, &[ks(b'Q')], 0, true, true, false, false),
+            RIGHT_SHOULDER,
+        );
+        // Horn (G) and headlights (H) still remain vehicle keys.
+        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false, false), LEFT_STICK);
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false, false), B);
     }
 
     #[test]
     fn classic_preset_keys_emit_the_games_default_pad_actions() {
         let b = build_bindings(&preset_entries(Profile::Classic));
-        let press = |vk: u8| eval_buttons(&b, &[ks(vk)], 0, false, false, false);
+        let press = |vk: u8| eval_buttons(&b, &[ks(vk)], 0, false, false, false, false);
         // Shift runs (L3), it does not jump (A).
         assert_eq!(press(0x10), LEFT_STICK);
         // Space jumps (A), it does not melee (X).
@@ -3149,17 +3230,17 @@ mod tests {
         assert_eq!(press(0x14), LEFT_STICK | RIGHT_STICK);
         // Tab can stay held while the mouse switches panels (LB + RB).
         assert_eq!(
-            eval_buttons(&b, &[ks(0x09)], MB_MIDDLE, false, false, false),
+            eval_buttons(&b, &[ks(0x09)], MB_MIDDLE, false, false, false, false),
             LEFT_SHOULDER | RIGHT_SHOULDER,
         );
-        assert_eq!(eval_buttons(&b, &[], MB_MIDDLE, false, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[], MB_MIDDLE, false, false, false, false), RIGHT_SHOULDER);
         // Keyboard B still sends melee (X).
         assert_eq!(press(b'B'), X);
         // In a vehicle: Space handbrake is A (same button), G horn, Q D-pad Left, H headlights.
-        assert_eq!(eval_buttons(&b, &[ks(0x20)], 0, true, false, false), A);
-        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false), LEFT_STICK);
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
-        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), B);
+        assert_eq!(eval_buttons(&b, &[ks(0x20)], 0, true, false, false, false), A);
+        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false, false), LEFT_STICK);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false, false), LEFT);
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false, false), B);
         // On foot G walks (no pad button) and H is only headlights in a vehicle.
         assert_eq!(press(b'G'), 0);
         assert_eq!(press(b'H'), 0);
@@ -3384,14 +3465,14 @@ mod tests {
     fn focus_presses_ls_and_rs_and_mouse4_override_suppresses_default_lb() {
         // Default: CapsLock presses LS + RS, while Mouse4 keeps default LB.
         let def = build_bindings(&HashMap::new());
-        assert_eq!(eval_buttons(&def, &[ks(0x14)], 0, false, false, false), LEFT_STICK | RIGHT_STICK);
-        assert_eq!(eval_buttons(&def, &[], MB_X1, false, false, false), LEFT_SHOULDER);
+        assert_eq!(eval_buttons(&def, &[ks(0x14)], 0, false, false, false, false), LEFT_STICK | RIGHT_STICK);
+        assert_eq!(eval_buttons(&def, &[], MB_X1, false, false, false, false), LEFT_SHOULDER);
 
         // Rebound to Mouse4: Mouse4 presses LS + RS only (does not also trigger LB).
         let map = parse_ini_text("focus = Mouse4\n");
         let b = build_bindings(&map);
-        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), LEFT_STICK | RIGHT_STICK);
-        assert_eq!(eval_buttons(&b, &[], MB_X2, false, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false, false), LEFT_STICK | RIGHT_STICK);
+        assert_eq!(eval_buttons(&b, &[], MB_X2, false, false, false, false), RIGHT_SHOULDER);
         assert_eq!(parse_vk("Mouse4"), Some(0x05));
         assert_eq!(parse_vk("Mouse5"), Some(0x06));
         assert_eq!(vk_name(0x05), "Mouse4");
@@ -3408,18 +3489,18 @@ mod tests {
         // `melee = Mouse4`: Mouse4 presses X (melee), not the LB fallback.
         let map = parse_ini_text("melee = Mouse4\n");
         let b = build_bindings(&map);
-        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), X);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false, false), X);
         // `rt = Mouse4`: Mouse4 is claimed by the trigger, no LB fallback.
         let map = parse_ini_text("rt = Mouse4\n");
         let b = build_bindings(&map);
         assert_eq!(b.right_trigger_vk, 0x05);
-        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false, false), 0);
     }
 
     #[test]
     fn melee_adds_a_key_for_x_beside_jump() {
-        let mouse4 = |b: &Bindings| eval_buttons(b, &[], MB_X1, false, false, false);
-        let space = |b: &Bindings| eval_buttons(b, &[ks(0x20)], 0, false, false, false);
+        let mouse4 = |b: &Bindings| eval_buttons(b, &[], MB_X1, false, false, false, false);
+        let space = |b: &Bindings| eval_buttons(b, &[ks(0x20)], 0, false, false, false, false);
         // An explicit X binding and a separate melee binding both emit X.
         let b = build_bindings(&parse_ini_text("jump = SPACE\nmelee = Mouse4\n"));
         assert_eq!(mouse4(&b), X, "Mouse4 presses X, not LB");
@@ -3438,7 +3519,7 @@ mod tests {
     #[test]
     fn driving_space_maps_to_a_handbrake_without_on_foot_binding() {
         let cfg = default_bindings();
-        let buttons = eval_buttons(&cfg, &[ks(0x20)], 0, true, false, false);
+        let buttons = eval_buttons(&cfg, &[ks(0x20)], 0, true, false, false, false);
         assert_ne!(buttons & A, 0, "Space should press A handbrake while driving");
         assert_eq!(buttons & X, 0, "Space must not also trigger on-foot X binding");
     }
@@ -3472,7 +3553,7 @@ mod tests {
     fn driving_preserves_gas_brake_and_motorcycle_lean() {
         let cfg = default_bindings();
         let keys = [ks(b'W'), ks(0xA0)];
-        let mut buttons = eval_buttons(&cfg, &keys, 0, true, false, false);
+        let mut buttons = eval_buttons(&cfg, &keys, 0, true, false, false, false);
         let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
         apply_driving_overrides(&cfg, &keys, 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
         assert_eq!((lt, rt, ly), (0.0, 1.0, 1.0));
@@ -3485,19 +3566,19 @@ mod tests {
         cfg.buttons.push((b'G', X));
         let space = [ks(0x20)];
         // On foot: Space remains X.
-        assert_eq!(eval_buttons(&cfg, &space, 0, false, false, false), X);
+        assert_eq!(eval_buttons(&cfg, &space, 0, false, false, false, false), X);
         // Normal driving: Space becomes A (Handbrake) and suppresses X.
-        assert_eq!(eval_buttons(&cfg, &space, 0, true, false, false), A);
+        assert_eq!(eval_buttons(&cfg, &space, 0, true, false, false, false), A);
         // Normal driving with secondary X key held simultaneously: keeps both A and X.
         let space_and_g = [ks(0x20), ks(b'G')];
-        assert_eq!(eval_buttons(&cfg, &space_and_g, 0, true, false, false), A | X);
+        assert_eq!(eval_buttons(&cfg, &space_and_g, 0, true, false, false, false), A | X);
         // Cinematic camera in vehicle: Space yields back to X (Enable Auto Drive).
-        assert_eq!(eval_buttons(&cfg, &space, 0, true, true, false), X);
+        assert_eq!(eval_buttons(&cfg, &space, 0, true, false, true, false), X);
         // Mouse4 bound to handbrake: stays LB on foot, pulls pure handbrake (A) while driving.
         let mut mb_cfg = default_bindings();
         mb_cfg.handbrake_vk = 0x05;
-        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, false, false, false), LEFT_SHOULDER);
-        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, true, false, false), A);
+        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, false, false, false, false), LEFT_SHOULDER);
+        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, true, false, false, false), A);
     }
 
     #[test]
@@ -3666,8 +3747,8 @@ mod tests {
         assert_eq!(fly(&b, &[ks(b'Q')], 0).0, X);
         assert_eq!(fly(&b, &[ks(b'W')], 0).4, 1.0);
         // Off the pilot seat nothing changes: Num8 is D-pad Up, Q is cover.
-        assert_eq!(eval_buttons(&b, &[ks(0x68)], 0, false, false, false), UP);
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, false, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[ks(0x68)], 0, false, false, false, false), UP);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, false, false, false, false), RIGHT_SHOULDER);
     }
 
     #[test]
@@ -3723,16 +3804,16 @@ mod tests {
     #[test]
     fn side_buttons_bound_to_a_drag_do_not_press_lb_rb_or_show_in_prompts() {
         let b = build_bindings(&preset_entries(Profile::Classic));
-        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, true), 0);
-        assert_eq!(eval_buttons(&b, &[], MB_X2, false, false, true), 0);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false, true), 0);
+        assert_eq!(eval_buttons(&b, &[], MB_X2, false, false, false, true), 0);
         use larp_core::pad::PadControl as C;
         let bound = bound_keys_of(&b);
         assert!(!keys_of(&bound, C::LeftShoulder).contains(&0x05));
         assert!(!keys_of(&bound, C::RightShoulder).contains(&0x06));
         // Modern PC default: the side buttons are still LB / RB.
         let d = default_bindings();
-        assert_eq!(eval_buttons(&d, &[], MB_X1, false, false, true), LEFT_SHOULDER);
-        assert_eq!(eval_buttons(&d, &[], MB_X2, false, false, true), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&d, &[], MB_X1, false, false, false, true), LEFT_SHOULDER);
+        assert_eq!(eval_buttons(&d, &[], MB_X2, false, false, false, true), RIGHT_SHOULDER);
     }
 
     #[cfg(windows)]

@@ -226,10 +226,15 @@ fn budget_from(from: u8) -> &'static str {
 /// multiple of 64 KiB, as the title counts its use (a small page is
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
+/// Default protected small-category floor (100 MiB, Wave 2.0B): preserves all 8 non-bulk
+/// UI/Scaleform/Phone/ATM/Character/Weapon/Prop categories (`<= 100 MiB`) 100% intact when
+/// `--stream-budget` trims the global pool, eliminating black phone & ATM UI stream refusals.
+const DEFAULT_STREAM_CAT_FLOOR_MB: u64 = 100;
+
 fn parse_cat_floor_mb(raw: Option<&str>) -> u64 {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(s) => s.parse::<u64>().unwrap_or(32),
-        None => 32,
+        Some(s) => s.parse::<u64>().unwrap_or(DEFAULT_STREAM_CAT_FLOOR_MB),
+        None => DEFAULT_STREAM_CAT_FLOOR_MB,
     }
 }
 
@@ -260,7 +265,14 @@ thread_local! {
     static CONSECUTIVE_REFUSALS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+/// Shadow atomic tracking whether the stream pool recently hit its budget
+/// ceiling (v0.8 Wave 2.4). Cleared immediately on any `unblock`, `unslot`, or
+/// successful allocation so burst refusals can apply backoff without extra lock
+/// traffic.
+static AT_BUDGET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn note_budget_refusal() {
+    AT_BUDGET.store(true, std::sync::atomic::Ordering::Release);
     let n = CONSECUTIVE_REFUSALS.with(|c| {
         let next = c.get().saturating_add(1);
         c.set(next);
@@ -272,6 +284,7 @@ fn note_budget_refusal() {
 }
 
 fn reset_budget_refusals() {
+    AT_BUDGET.store(false, std::sync::atomic::Ordering::Release);
     CONSECUTIVE_REFUSALS.with(|c| c.set(0));
 }
 
@@ -788,6 +801,7 @@ impl State {
         self.blocks.remove(&page);
         self.give(page, b.order as usize, b.committed);
         self.counted = self.counted.saturating_sub(round64k(bytes));
+        AT_BUDGET.store(false, std::sync::atomic::Ordering::Release);
         // The buffers whose memory lies in it have their pieces released, and the
         // ray-tracing structures named in it end.
         crate::pieces::released(address, PAGE << b.order);
@@ -911,6 +925,7 @@ impl State {
         self.give(page, 0, 1);
         t.set_used(t.used().wrapping_sub(PAGE as u64));
         self.counted = self.counted.saturating_sub(PAGE as u64);
+        AT_BUDGET.store(false, std::sync::atomic::Ordering::Release);
         add(SMALL_EMPTIED, 1);
         // The title's pager unmaps it for both processors.
         let at = self.address(page);
@@ -957,6 +972,13 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     }
     let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
     if t.used().wrapping_add(total) > t.budget() {
+        t.starve();
+        refuse(REFUSED_BUDGET, total);
+        drop(t);
+        note_budget_refusal();
+        return false;
+    }
+    if AT_BUDGET.load(std::sync::atomic::Ordering::Acquire) && t.used() == t.budget() && total > 0 {
         t.starve();
         refuse(REFUSED_BUDGET, total);
         drop(t);
@@ -1638,8 +1660,36 @@ mod tests {
     }
 
     #[test]
+    fn scale_category_budgets_100mb_floor_preserves_ui_and_character_pools_intact() {
+        const MIB: u64 = 1 << 20;
+        let gta6 = [
+            1029 * MIB,
+            96 * MIB,
+            100 * MIB,
+            80 * MIB,
+            100 * MIB,
+            16 * MIB,
+            8 * MIB,
+            16 * MIB,
+            1 * MIB,
+            0,
+        ];
+        let scaled = scale_category_budgets(
+            3977 * MIB,
+            3150 * MIB,
+            gta6,
+            DEFAULT_STREAM_CAT_FLOOR_MB * MIB,
+        );
+        // Categories 1..=8 (UI/Scaleform/Phone/ATM/Character/Props <= 100 MiB) stay 100% uncut.
+        assert_eq!(scaled[1..10], gta6[1..10]);
+        // Only bulk Category 0 scales proportionally.
+        assert!(scaled[0] >= 810 * MIB && scaled[0] <= 820 * MIB);
+        assert!(scaled.iter().sum::<u64>() <= 3150 * MIB);
+    }
+
+    #[test]
     fn pager_yield_cadence_and_env_parsers_work() {
-        assert_eq!(parse_cat_floor_mb(None), 32);
+        assert_eq!(parse_cat_floor_mb(None), DEFAULT_STREAM_CAT_FLOOR_MB);
         assert_eq!(parse_cat_floor_mb(Some("0")), 0);
         assert_eq!(parse_cat_floor_mb(Some(" 64 ")), 64);
 

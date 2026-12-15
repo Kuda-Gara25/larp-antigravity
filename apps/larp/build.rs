@@ -117,8 +117,18 @@ fn quad_mask_ud_dword(source: &str) -> Option<u32> {
     None
 }
 
+/// Parses optional `// LARP_ENABLE_16BIT_TYPES` directive from a shader source
+/// so opt-in replacements compile with native DXIL 16-bit (`float16_t`) ALU.
+fn enable_16bit_types(source: &str) -> bool {
+    source
+        .lines()
+        .take(32)
+        .any(|line| line.trim() == "// LARP_ENABLE_16BIT_TYPES")
+}
+
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
+#[allow(clippy::too_many_arguments)]
 fn compile(
     dxc: &Path,
     from: &Path,
@@ -127,10 +137,14 @@ fn compile(
     heap_size: Option<u32>,
     opt_flag: &str,
     quad_mask_dword: Option<u32>,
+    use_16bit: bool,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
     command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt_flag, "-Qstrip_reflect", "-Qstrip_debug"]);
+    if use_16bit {
+        command.arg("-enable-16bit-types");
+    }
     if let Some(size) = heap_size {
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
@@ -179,7 +193,7 @@ fn replacements() {
     let mut include = None;
     newest_include(&shaders, &mut include);
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, Option<u32>)> = Vec::new();
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, Option<u32>, bool)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -205,6 +219,7 @@ fn replacements() {
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
+        let use_16bit = enable_16bit_types(&source);
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         let quad_dword = if profile == "ps_6_6" { quad_mask_ud_dword(&source) } else { None };
         let variants: Vec<(PathBuf, String, Option<u32>, &str, Option<u32>)> = [
@@ -242,7 +257,7 @@ fn replacements() {
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, quad_mask_dword));
+            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, quad_mask_dword, use_16bit));
         }
     }
     if !jobs.is_empty() {
@@ -252,9 +267,9 @@ fn replacements() {
         const HEAVY_SHADER_BYTES: u64 = 150 * 1024;
         let (serial_jobs, parallel_jobs_list): (Vec<_>, Vec<_>) = jobs
             .into_iter()
-            .partition(|(from, _, _, _, _, _)| std::fs::metadata(from).is_ok_and(|m| m.len() > HEAVY_SHADER_BYTES));
-        for (from, to, profile, heap_size, opt_flag, quad_mask_dword) in serial_jobs {
-            if let Err(e) = compile(&compiler, from, &to, profile, heap_size, opt_flag, quad_mask_dword) {
+            .partition(|(from, _, _, _, _, _, _)| std::fs::metadata(from).is_ok_and(|m| m.len() > HEAVY_SHADER_BYTES));
+        for (from, to, profile, heap_size, opt_flag, quad_mask_dword, use_16bit) in serial_jobs {
+            if let Err(e) = compile(&compiler, from, &to, profile, heap_size, opt_flag, quad_mask_dword, use_16bit) {
                 failed.push(e);
             }
         }
@@ -267,13 +282,13 @@ fn replacements() {
                     scope.spawn(|| {
                         loop {
                             let index = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(&(from, ref to, profile, heap_size, opt_flag, quad_mask_dword)) =
+                            let Some(&(from, ref to, profile, heap_size, opt_flag, quad_mask_dword, use_16bit)) =
                                 parallel_jobs_list.get(index)
                             else {
                                 break;
                             };
                             if let Err(e) =
-                                compile(&compiler, from, to, profile, heap_size, opt_flag, quad_mask_dword)
+                                compile(&compiler, from, to, profile, heap_size, opt_flag, quad_mask_dword, use_16bit)
                             {
                                 compile_failed.lock().unwrap().push((index, e));
                             }

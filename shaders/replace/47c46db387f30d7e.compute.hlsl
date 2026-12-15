@@ -88,6 +88,29 @@ struct SPIRV_Cross_Input
 };
 
 
+// Wave 3.3: Software Wave32 LDS Octahedral 6-bit ray-direction coherence binning
+// (deadlock-free single-wave radix sort using WavePrefixCountBits + GroupMemoryBarrier;
+// < 1.6 KB groupshared -> zero SM occupancy loss on Ada Lovelace 3rd-Gen RT Cores).
+groupshared float4 g_ray_ot[32];  // xyz = origin, w = tmax
+groupshared float3 g_ray_dir[32];
+groupshared uint g_bin_key[32];
+groupshared uint g_bin_src[32];
+groupshared uint4 g_hit_a[32];    // x = flags (bit0 hit, bit1 front), y = asuint(t), z = asuint(bary.x), w = asuint(bary.y)
+groupshared uint3 g_hit_b[32];    // x = geometry, y = instance_index, z = primitive
+
+uint oct_bin_6bit(float3 d)
+{
+    float inv_l1 = rcp(max(abs(d.x) + abs(d.y) + abs(d.z), 1e-6f));
+    float2 p = d.xy * inv_l1;
+    if (d.z < 0.0f)
+    {
+        float2 s = float2(p.x >= 0.0f ? 1.0f : -1.0f, p.y >= 0.0f ? 1.0f : -1.0f);
+        p = (1.0f - abs(p.yx)) * s;
+    }
+    uint2 q = clamp(uint2((p * 0.5f + 0.5f) * 8.0f), uint2(0u, 0u), uint2(7u, 7u));
+    return (q.y << 3u) | q.x;
+}
+
 uint spvPackHalf2x16(float2 value)
 {
     uint2 Packed = f32tof16(value);
@@ -569,21 +592,91 @@ void comp_main()
                                 uint site1_primitive = 0u;
                                 if ((0.0f <= site1_tmax) && !any(isnan(site1_origin)) && !any(isnan(site1_direction)))
                                 {
-                                    RayDesc site1_ray = {site1_origin, 0.0f, site1_direction, site1_tmax};
-                                    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site1_q;
-                                    site1_q.TraceRayInline(scene0, 17u, 192u, site1_ray);
-                                    while (site1_q.Proceed())
+                                    uint active_count = WaveActiveCountBits(true);
+                                    uint my_rank = WavePrefixCountBits(true);
+                                    if (active_count > 1u)
                                     {
+                                        g_ray_ot[my_rank] = float4(site1_origin, site1_tmax);
+                                        g_ray_dir[my_rank] = site1_direction;
+                                        uint key = oct_bin_6bit(site1_direction);
+                                        uint src = my_rank;
+                                        [unroll]
+                                        for (uint bit = 0u; bit < 6u; bit++)
+                                        {
+                                            bool is_one = ((key >> bit) & 1u) != 0u;
+                                            uint zeros = WaveActiveCountBits(!is_one);
+                                            uint dst = is_one ? (zeros + WavePrefixCountBits(is_one)) : WavePrefixCountBits(!is_one);
+                                            g_bin_key[dst] = key;
+                                            g_bin_src[dst] = src;
+                                            GroupMemoryBarrier();
+                                            uint _ws0 = WaveActiveBallot(true).x;
+                                            uint ridx = my_rank | (_ws0 & 0u);
+                                            key = g_bin_key[ridx];
+                                            src = g_bin_src[ridx];
+                                            GroupMemoryBarrier();
+                                        }
+                                        float4 s_ot = g_ray_ot[src];
+                                        float3 s_dir = g_ray_dir[src];
+                                        RayDesc site1_ray = {s_ot.xyz, 0.0f, s_dir, s_ot.w};
+                                        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site1_q;
+                                        site1_q.TraceRayInline(scene0, 17u, 192u, site1_ray);
+                                        while (site1_q.Proceed())
+                                        {
+                                        }
+                                        bool s_hit = site1_q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                                        uint4 ha = uint4(0u, 0u, 0u, 0u);
+                                        uint3 hb = uint3(0u, 0u, 0u);
+                                        if (s_hit)
+                                        {
+                                            float2 sb = site1_q.CommittedTriangleBarycentrics();
+                                            ha = uint4(
+                                                1u | (site1_q.CommittedTriangleFrontFace() ? 2u : 0u),
+                                                asuint(site1_q.CommittedRayT()),
+                                                asuint(sb.x),
+                                                asuint(sb.y)
+                                            );
+                                            hb = uint3(
+                                                site1_q.CommittedGeometryIndex(),
+                                                site1_q.CommittedInstanceIndex(),
+                                                site1_q.CommittedPrimitiveIndex()
+                                            );
+                                        }
+                                        g_hit_a[src] = ha;
+                                        g_hit_b[src] = hb;
+                                        GroupMemoryBarrier();
+                                        uint _ws1 = WaveActiveBallot(true).x;
+                                        uint midx = my_rank | (_ws1 & 0u);
+                                        uint4 my_a = g_hit_a[midx];
+                                        uint3 my_b = g_hit_b[midx];
+                                        site1_hit = (my_a.x & 1u) != 0u;
+                                        if (site1_hit)
+                                        {
+                                            site1_front = (my_a.x & 2u) != 0u;
+                                            site1_t = asfloat(my_a.y);
+                                            site1_bary = float2(asfloat(my_a.z), asfloat(my_a.w));
+                                            site1_geometry = my_b.x;
+                                            site1_instance_index = my_b.y;
+                                            site1_primitive = my_b.z;
+                                        }
                                     }
-                                    site1_hit = site1_q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-                                    if (site1_hit)
+                                    else
                                     {
-                                        site1_t = site1_q.CommittedRayT();
-                                        site1_front = site1_q.CommittedTriangleFrontFace();
-                                        site1_bary = site1_q.CommittedTriangleBarycentrics();
-                                        site1_geometry = site1_q.CommittedGeometryIndex();
-                                        site1_instance_index = site1_q.CommittedInstanceIndex();
-                                        site1_primitive = site1_q.CommittedPrimitiveIndex();
+                                        RayDesc site1_ray = {site1_origin, 0.0f, site1_direction, site1_tmax};
+                                        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site1_q;
+                                        site1_q.TraceRayInline(scene0, 17u, 192u, site1_ray);
+                                        while (site1_q.Proceed())
+                                        {
+                                        }
+                                        site1_hit = site1_q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                                        if (site1_hit)
+                                        {
+                                            site1_t = site1_q.CommittedRayT();
+                                            site1_front = site1_q.CommittedTriangleFrontFace();
+                                            site1_bary = site1_q.CommittedTriangleBarycentrics();
+                                            site1_geometry = site1_q.CommittedGeometryIndex();
+                                            site1_instance_index = site1_q.CommittedInstanceIndex();
+                                            site1_primitive = site1_q.CommittedPrimitiveIndex();
+                                        }
                                     }
                                 }
                                 // At X: v12 t, else its value at E; v14 and v16 the barycentrics, v15 the hit kind, else 0

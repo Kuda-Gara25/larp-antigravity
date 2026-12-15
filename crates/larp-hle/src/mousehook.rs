@@ -19,7 +19,7 @@
 //! prologue matches that build's bytes.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -52,6 +52,16 @@ const LIVE_US: u64 = 100_000;
 const BLEND_US: u64 = 1_500;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
 const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
+/// Maximum age of the live camera vertical FOV sample reported by the render thread.
+const LIVE_FOV_MAX_AGE_US: u64 = 250_000;
+/// Vertical FOV ceiling (degrees) considered an optical sniper rifle scope when armed-aiming.
+/// Pistols, SMGs, shotguns, and assault rifles ADS around ~36-50 deg; sniper scopes drop to ~4-28 deg.
+const SNIPER_SCOPE_MAX_FOV_DEG: f32 = 28.0;
+/// Lower bound for `LookInputBlock` zoom scales (`+0x30`/`+0x34`) so deep sniper zoom never falls back to 1.0.
+const ZOOM_SCALE_MIN: f32 = 0.002;
+const ZOOM_SCALE_MAX: f32 = 2.0;
+/// Fallback `zoom_x` ceiling when live camera FOV has not been reported yet.
+const SNIPER_SCOPE_FALLBACK_MAX_ZOOM_X: f32 = 0.52;
 
 /// The image, once the look hook is in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -60,6 +70,10 @@ static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// walking the HUD table on the camera thread.
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
 static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
+/// Latest camera vertical FOV (degrees, `f32::to_bits`) and timestamp (µs since `START`),
+/// fed every render frame by `apps/larp/src/hooks.rs`.
+static LIVE_FOV_BITS: AtomicU32 = AtomicU32::new(0);
+static LIVE_FOV_US: AtomicU64 = AtomicU64::new(0);
 /// Mouse counts not yet given to the camera.
 static CAM_DX: AtomicI32 = AtomicI32::new(0);
 static CAM_DY: AtomicI32 = AtomicI32::new(0);
@@ -68,6 +82,51 @@ static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 /// `(block, when, dx, dy)` of the last hand-out, for the second camera.
 static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// Records the live render camera's vertical FOV in degrees for sniper-scope
+/// sensitivity scaling. Safe to call every frame regardless of upscaler/FG state.
+pub fn note_camera_fov(fov_degrees: f32) {
+    if fov_degrees.is_finite() && (1.0..=150.0).contains(&fov_degrees) {
+        LIVE_FOV_BITS.store(fov_degrees.to_bits(), Ordering::Relaxed);
+        LIVE_FOV_US.store(now_us(), Ordering::Release);
+    }
+}
+
+fn fresh_camera_fov_degrees(now: u64) -> Option<f32> {
+    let stamped = LIVE_FOV_US.load(Ordering::Acquire);
+    if stamped == 0 || now.saturating_sub(stamped) > LIVE_FOV_MAX_AGE_US {
+        return None;
+    }
+    let fov = f32::from_bits(LIVE_FOV_BITS.load(Ordering::Relaxed));
+    (fov.is_finite() && (1.0..=150.0).contains(&fov)).then_some(fov)
+}
+
+#[inline]
+pub(crate) fn sanitize_zoom_scale(raw: f32) -> Option<f32> {
+    (raw.is_finite() && (ZOOM_SCALE_MIN..=ZOOM_SCALE_MAX).contains(&raw)).then_some(raw)
+}
+
+/// Returns true ONLY when the player is aiming an equipped weapon on foot AND
+/// looking through an optical sniper scope (narrow camera FOV `<= 28 deg`, or
+/// fallback narrow `zoom_x` when live FOV is unavailable).
+pub(crate) fn is_sniper_scope_active(
+    armed_aiming: bool,
+    live_fov_deg: Option<f32>,
+    zoom_x: Option<f32>,
+) -> bool {
+    if !armed_aiming {
+        return false;
+    }
+    if let Some(fov) = live_fov_deg {
+        return fov <= SNIPER_SCOPE_MAX_FOV_DEG;
+    }
+    zoom_x.is_some_and(|zx| (ZOOM_SCALE_MIN..=SNIPER_SCOPE_FALLBACK_MAX_ZOOM_X).contains(&zx))
+}
+
+/// Live check for the emulated right-stick fallback path (`gameinput::mouse`).
+pub(crate) fn sniper_scope_currently_active() -> bool {
+    is_sniper_scope_active(mouse::is_armed_aiming(), fresh_camera_fov_degrees(now_us()), None)
+}
 
 fn parse_direct_camera(value: Option<&str>) -> bool {
     match value.map(|v| v.trim().to_ascii_lowercase()) {
@@ -235,15 +294,26 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     }
     let _ = std::panic::catch_unwind(|| {
         let base = BASE.load(Ordering::Relaxed);
-        let sens = *CAMERA_SENS * mouse::camera_look_sensitivity();
+        let base_sens = *CAMERA_SENS * mouse::camera_look_sensitivity();
         let invert_y = mouse::look_invert_y();
         // SAFETY: `block` is the live `LookInputBlock` whose callee just
         // filled `+0x00..+0x38`; `base + ENGINE_TIME_MS` lies inside mapped `.data`.
         unsafe {
             let zoom_x = (block as *const u8).add(0x30).cast::<f32>().read_unaligned();
             let zoom_y = (block as *const u8).add(0x34).cast::<f32>().read_unaligned();
-            let sx = if zoom_x.is_finite() && (0.02..=2.0).contains(&zoom_x) { zoom_x } else { 1.0 };
-            let sy = if zoom_y.is_finite() && (0.02..=2.0).contains(&zoom_y) { zoom_y } else { 1.0 };
+            let zoom_x_opt = sanitize_zoom_scale(zoom_x);
+            let sx = zoom_x_opt.unwrap_or(1.0);
+            let sy = sanitize_zoom_scale(zoom_y).unwrap_or(1.0);
+            let scope_mult = if is_sniper_scope_active(
+                mouse::is_armed_aiming(),
+                fresh_camera_fov_degrees(now_us()),
+                zoom_x_opt,
+            ) {
+                mouse::sniper_scope_multiplier()
+            } else {
+                1.0
+            };
+            let sens = base_sens * scope_mult;
             // Z up, right handed: the mouse right (+dx) turns clockwise
             // (-heading), the mouse up (-dy) raises the pitch.
             let dh = -(dx as f32) * sens * sx;
@@ -389,7 +459,7 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_direct_camera;
+    use super::{is_sniper_scope_active, parse_direct_camera, sanitize_zoom_scale};
 
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {
@@ -404,5 +474,31 @@ mod tests {
         assert!(!parse_direct_camera(Some("off")));
         assert!(!parse_direct_camera(Some("false")));
         assert!(!parse_direct_camera(Some(" OFF ")));
+    }
+
+    #[test]
+    fn sniper_scope_halves_sensitivity_only_when_armed_aiming_at_narrow_scope_fov_and_leaves_regular_ads_untouched() {
+        // Regular hip-fire or ADS (pistol/SMG/rifle ~36-60 deg) never triggers sniper scope scaling.
+        assert!(!is_sniper_scope_active(false, Some(10.0), Some(0.1)));
+        assert!(!is_sniper_scope_active(true, Some(55.0), Some(0.8)));
+        assert!(!is_sniper_scope_active(true, Some(40.0), Some(0.45)));
+        assert!(!is_sniper_scope_active(true, Some(28.5), Some(0.3)));
+
+        // Armed aiming at sniper optical scope FOV (<= 28 deg) activates the multiplier.
+        assert!(is_sniper_scope_active(true, Some(28.0), Some(0.4)));
+        assert!(is_sniper_scope_active(true, Some(12.0), Some(0.15)));
+        assert!(is_sniper_scope_active(true, Some(5.0), Some(0.005)));
+
+        // Fallback when live FOV is unavailable: only very tight zoom_x (<= 0.52) while armed-aiming.
+        assert!(is_sniper_scope_active(true, None, Some(0.50)));
+        assert!(is_sniper_scope_active(true, None, Some(0.005)));
+        assert!(!is_sniper_scope_active(true, None, Some(0.75)));
+        assert!(!is_sniper_scope_active(false, None, Some(0.10)));
+
+        // Deep sniper zoom scales (e.g. 0.005) stay valid instead of falling back to 1.0.
+        assert_eq!(sanitize_zoom_scale(0.005), Some(0.005));
+        assert_eq!(sanitize_zoom_scale(0.002), Some(0.002));
+        assert_eq!(sanitize_zoom_scale(0.0005), None);
+        assert_eq!(sanitize_zoom_scale(f32::NAN), None);
     }
 }

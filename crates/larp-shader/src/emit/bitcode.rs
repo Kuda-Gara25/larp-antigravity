@@ -171,6 +171,7 @@ pub(crate) enum Cast {
     UiToFp = 5,
     SiToFp = 6,
     FpTrunc = 7,
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -410,6 +411,11 @@ impl Module {
         let t = self.float();
         self.constant(t, Const::Float(bits))
     }
+    /// Returns a 16-bit IEEE 754 `half` constant (`TypeDef::Half`).
+    pub fn f16(&mut self, bits: u16) -> V {
+        let t = self.half();
+        self.constant(t, Const::Float(u32::from(bits)))
+    }
     pub fn undef(&mut self, ty: Ty) -> V {
         self.constant(ty, Const::Undef)
     }
@@ -489,6 +495,39 @@ impl Module {
     /// a `String` or parameter `Vec<Ty>` on hit, verifying its stored signature
     /// matches `(ret, [opcode_ty, args...])` so no type-table side effect is
     /// ever bypassed on a mismatch.
+    /// Declares or reuses a `dx.op.<name>` intrinsic with the exact signature
+    /// `(ret, [i32, arg_tys...])` and returns its function table index.
+    pub(crate) fn ensure_dx_op_fn(
+        &mut self,
+        name: &str,
+        ret: Ty,
+        arg_tys: &[Ty],
+        attr: Attr,
+    ) -> u32 {
+        let full = format!("dx.op.{name}");
+        let i32t = self.int(32);
+        if let Some(&id) = self.func_ids.get(&full) {
+            let fty = self.funcs[id as usize].ty;
+            if let TypeDef::Func(f_ret, ref f_params) = self.types[fty.0 as usize]
+                && f_ret == ret
+                && f_params.len() == 1 + arg_tys.len()
+                && f_params[0] == i32t
+                && f_params[1..].iter().eq(arg_tys.iter())
+            {
+                return id;
+            }
+        }
+        let mut params = Vec::with_capacity(1 + arg_tys.len());
+        params.push(i32t);
+        params.extend_from_slice(arg_tys);
+        let fty = self.func_ty(ret, params);
+        self.ptr(fty);
+        let V::Func(id) = self.function(&full, fty, Some(attr), false) else {
+            unreachable!();
+        };
+        id
+    }
+
     pub(crate) fn existing_dx_op(
         &self,
         name: &str,

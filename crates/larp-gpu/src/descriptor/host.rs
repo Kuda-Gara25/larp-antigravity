@@ -2950,11 +2950,11 @@ fn stage_empty_views_enabled() -> bool {
     })
 }
 
-/// Geometry of a thread's 4-way set-associative per-list shadow lookup memo
-/// (`128 sets × 4 ways = 512` slots, selective invalidation up to 32 stage changes).
-const COPY_MEMO_SETS: usize = 128;
+/// Geometry of a thread's 4-way set-associative cross-list shadow lookup memo
+/// (`256 sets × 4 ways = 1024` slots, selective invalidation up to 128 stage changes).
+const COPY_MEMO_SETS: usize = 256;
 const COPY_MEMO_WAYS: usize = 4;
-const COPY_MEMO_MAX_DELTA: usize = 32;
+const COPY_MEMO_MAX_DELTA: usize = 128;
 
 /// Gelombang 2 (Masalah 5A/5B): lock-free counters for `CopyMemo` & descriptor heap peaks.
 static COPY_MEMO_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3029,14 +3029,19 @@ impl<T> CopyMemo<T> {
     }
 
     fn clear_for(&mut self, list: usize) {
-        if list == 0 || self.list == list {
+        // Cross-list retention (v0.8 Wave 2.2, Invariant #5): CopyMemo holds only
+        // Weak<Shadow> global handles with zero HostList references and always
+        // re-verifies stage::seq() & frame::current() after Weak::upgrade().
+        // Only a global invalidate (`list == 0`) clears the memo; per-list close/reset
+        // keeps warm entries alive for the next command list in the same frame.
+        if list == 0 {
             self.clear();
         }
     }
 
     fn set_index(address: u64, len: u64) -> usize {
         let h = (address ^ (address >> 17) ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        ((h >> 57) as usize) & (COPY_MEMO_SETS - 1)
+        ((h >> 56) as usize) & (COPY_MEMO_SETS - 1)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3053,38 +3058,41 @@ impl<T> CopyMemo<T> {
         on_hit: impl FnOnce(&T),
         lookup: impl FnOnce(u64, u64) -> Option<std::sync::Arc<T>>,
     ) -> Option<std::sync::Arc<T>> {
-        if self.list != list || self.frame != frame_before {
+        if self.frame != frame_before {
             self.clear();
             self.list = list;
             self.seq = seq_before;
             self.frame = frame_before;
-        } else if self.seq != seq_before {
-            if self.filled == 0 {
-                self.seq = seq_before;
-            } else {
-                let mut ranges = [(0u64, 0u64); COPY_MEMO_MAX_DELTA];
-                if let Some(n) = changes_in_fn(self.seq, seq_before, &mut ranges) {
-                    let active = &ranges[..n];
-                    if !active.is_empty() {
-                        for set in &mut self.sets {
-                            for way in &mut set.ways {
-                                if let Some((a, l, _)) = way {
-                                    let a_end = a.saturating_add((*l).max(1));
-                                    if active.iter().any(|&(start, end)| *a < end && start < a_end) {
-                                        *way = None;
-                                        self.filled -= 1;
+        } else {
+            self.list = list;
+            if self.seq != seq_before {
+                if self.filled == 0 {
+                    self.seq = seq_before;
+                } else {
+                    let mut ranges = [(0u64, 0u64); COPY_MEMO_MAX_DELTA];
+                    if let Some(n) = changes_in_fn(self.seq, seq_before, &mut ranges) {
+                        let active = &ranges[..n];
+                        if !active.is_empty() {
+                            for set in &mut self.sets {
+                                for way in &mut set.ways {
+                                    if let Some((a, l, _)) = way {
+                                        let a_end = a.saturating_add((*l).max(1));
+                                        if active.iter().any(|&(start, end)| *a < end && start < a_end) {
+                                            *way = None;
+                                            self.filled -= 1;
+                                        }
                                     }
                                 }
                             }
                         }
+                        self.seq = seq_before;
+                        COPY_MEMO_RANGE_SAVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        self.clear();
+                        self.list = list;
+                        self.seq = seq_before;
+                        self.frame = frame_before;
                     }
-                    self.seq = seq_before;
-                    COPY_MEMO_RANGE_SAVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                } else {
-                    self.clear();
-                    self.list = list;
-                    self.seq = seq_before;
-                    self.frame = frame_before;
                 }
             }
         }
@@ -3108,7 +3116,7 @@ impl<T> CopyMemo<T> {
                         on_hit(&arc);
                         return Some(arc);
                     }
-                    self.clear_for(list);
+                    self.clear();
                     drop(arc);
                     return lookup(address, len);
                 }
@@ -3122,8 +3130,8 @@ impl<T> CopyMemo<T> {
         COPY_MEMO_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let found = lookup(address, len)?;
         // Only populate the cache if neither the stage sequence nor the frame
-        // advanced while `lookup` ran; otherwise discard stale entries for this
-        // list without caching a potentially superseded mapping.
+        // advanced while `lookup` ran; otherwise discard stale entries without
+        // caching a potentially superseded mapping.
         if read_seq() == seq_before && read_frame() == frame_before {
             let set = &mut self.sets[idx];
             if let Some(empty_w) = set.ways.iter().position(Option::is_none) {
@@ -3141,7 +3149,7 @@ impl<T> CopyMemo<T> {
                 set.ways[victim] = Some((address, len, std::sync::Arc::downgrade(&found)));
             }
         } else {
-            self.clear_for(list);
+            self.clear();
         }
         Some(found)
     }
@@ -4348,12 +4356,30 @@ pub(crate) mod texture_check {
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
 pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    null_for_with_kind(view, None, at);
+}
+
+/// Overwrites a retired staging slot with a matching null view without ever
+/// dereferencing raw title `Resource` pointers inside `view` (which may already
+/// have been `Release()`d and decommitted before `reaper_tx` drops `Kept`).
+pub(super) fn null_for_retired(view: &View, is_buffer: bool, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    null_for_with_kind(view, Some(is_buffer), at);
+}
+
+fn view_is_buffer_for_null(r: usize, desc: Option<&[u32; 10]>, known_buffer: Option<bool>) -> bool {
+    match known_buffer {
+        Some(is_buf) => is_buf || desc.is_some_and(|d| d[1] == 1),
+        None => crate::resource::buffer_bytes(r as crate::object::This).is_some()
+            || desc.is_some_and(|d| d[1] == 1),
+    }
+}
+
+fn null_for_with_kind(view: &View, known_buffer: Option<bool>, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
-    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
     // Unordered views: whether a buffer, and the title's view dimension.
     let (buffer, dimension) = match view {
         View::Unordered(r, _, desc) => (
-            is_buffer(r) || desc.is_some_and(|d| d[1] == 1),
+            view_is_buffer_for_null(*r, desc.as_ref(), known_buffer),
             desc.map(|d| d[1]),
         ),
         View::Placed(true, resource, desc) => (resource[0] == 1, Some(desc[1])),
@@ -4361,7 +4387,7 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         // a null 2D view where the shader expects a buffer is a mismatch
         // the hardware does not survive in general (GPU-based validation
         // reports it).
-        View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => {
+        View::Shader(r, desc) if view_is_buffer_for_null(*r, desc.as_ref(), known_buffer) => {
             return null_buffer_view(at);
         }
         View::Placed(false, resource, _) if resource[0] == 1 => return null_buffer_view(at),
@@ -5415,18 +5441,20 @@ mod tests {
         });
         assert_eq!(v3.as_deref(), Some(&30));
 
-        // Switching list invalidates cache.
+        // Switching list within the SAME frame & seq preserves cached Weak<Shadow> entries (Wave 2.2).
         let v4 = memo.get_or_insert_with(0x2000, 2, 11, 0xA000, 64, || 2, || 11, |_, _, _| None, |_| hits += 1, |_, _| {
             misses += 1;
             Some(d.clone())
         });
-        assert_eq!(v4.as_deref(), Some(&40));
-        assert_eq!((misses, hits), (5, 0));
+        assert_eq!(v4.as_deref(), Some(&30));
+        assert_eq!((misses, hits), (4, 1));
 
-        // Targeted clear_for ignores other lists and clears the matching list.
+        // Per-list clear_for(list != 0) is a safe no-op; global clear_for(0) clears everything.
         memo.clear_for(0x1000);
         assert_eq!(memo.filled, 1);
         memo.clear_for(0x2000);
+        assert_eq!(memo.filled, 1);
+        memo.clear_for(0);
         assert_eq!(memo.filled, 0);
 
         // Disabled memo_scope_with must not touch MEMO_LIST TLS.
@@ -5448,6 +5476,59 @@ mod tests {
             assert_eq!(MEMO_LIST.get(), 0x1111);
         }
         assert_eq!(MEMO_LIST.get(), 0);
+    }
+
+    #[test]
+    fn copy_memo_preserves_entries_across_list_switches_within_same_frame_and_seq() {
+        use std::sync::Arc;
+
+        let mut memo: CopyMemo<u64> = CopyMemo::default();
+        let s1 = Arc::new(100u64);
+        let s2 = Arc::new(200u64);
+        let mut hits = 0u32;
+        let mut misses = 0u32;
+
+        // Populate on list A.
+        let r1 = memo.get_or_insert_with(0xAAA, 5, 42, 0x10000, 256, || 5, || 42, |_, _, _| Some(0), |_| hits += 1, |_, _| {
+            misses += 1;
+            Some(s1.clone())
+        });
+        assert_eq!(r1.as_deref(), Some(&100));
+
+        // Switch to list B in same frame & seq: MUST HIT without re-querying shadow table.
+        let r2 = memo.get_or_insert_with(0xBBB, 5, 42, 0x10000, 256, || 5, || 42, |_, _, _| Some(0), |_| hits += 1, |_, _| {
+            misses += 1;
+            Some(s2.clone())
+        });
+        assert_eq!(r2.as_deref(), Some(&100));
+        assert_eq!((misses, hits), (1, 1));
+
+        // Selective delta invalidation of an unrelated range preserves entry across list C.
+        let r3 = memo.get_or_insert_with(
+            0xCCC,
+            7,
+            42,
+            0x10000,
+            256,
+            || 7,
+            || 42,
+            |_, _, out| {
+                out[0] = (0x50000, 0x51000);
+                Some(1)
+            },
+            |_| hits += 1,
+            |_, _| {
+                misses += 1;
+                Some(s2.clone())
+            },
+        );
+        assert_eq!(r3.as_deref(), Some(&100));
+        assert_eq!((misses, hits), (1, 2));
+        // Strong count stays 1 (Weak<Shadow> never pins streaming windows).
+        drop(r1);
+        drop(r2);
+        drop(r3);
+        assert_eq!(Arc::strong_count(&s1), 1);
     }
 
     #[test]
@@ -5881,13 +5962,15 @@ mod tests {
         assert!(Arc::ptr_eq(&got_race, &fresh_after_race));
         assert_eq!(memo.filled, 0);
 
-        // Frame change and list change also perform full clear.
+        // Frame change performs full clear, while list change in the same frame preserves entries (Wave 2.2).
         let _ = memo.get_or_insert_with(0x1000, 41, 10, keys[0].0, keys[0].1, || 41, || 10, |_, _, _| Some(0), |_| {}, |_, _| Some(owners[0].clone()));
         assert_eq!(memo.filled, 1);
         let _ = memo.get_or_insert_with(0x1000, 41, 11, keys[1].0, keys[1].1, || 41, || 11, |_, _, _| Some(0), |_| {}, |_, _| Some(owners[1].clone()));
         assert_eq!(memo.filled, 1);
         let _ = memo.get_or_insert_with(0x2000, 41, 11, keys[2].0, keys[2].1, || 41, || 11, |_, _, _| Some(0), |_| {}, |_, _| Some(owners[2].clone()));
-        assert_eq!(memo.filled, 1);
+        assert_eq!(memo.filled, 2);
+        memo.clear_for(0);
+        assert_eq!(memo.filled, 0);
     }
 
     #[test]
@@ -6003,6 +6086,21 @@ mod tests {
         assert_eq!((count, old), (1, vec![5]));
         let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
         assert!(old.is_empty());
+    }
+
+    #[test]
+    fn null_for_retired_never_dereferences_dangling_resource_pointer() {
+        // Bogus unmapped pointer simulating a `Box<Resource>` already freed & decommitted
+        // before `reaper_tx` drops `Kept` (v0.8 Wave 2.0A regression guard).
+        let dangling: usize = 0x0000_01e7_1a38_0c00;
+        assert!(view_is_buffer_for_null(dangling, None, Some(true)));
+        assert!(!view_is_buffer_for_null(dangling, None, Some(false)));
+        // Defense-in-depth: `resource::buffer_bytes` rejects unregistered/dangling pointers safely.
+        assert!(crate::resource::buffer_bytes(dangling as crate::object::This).is_none());
+        assert!(!view_is_buffer_for_null(dangling, None, None));
+        let mut buf_desc = [0u32; 10];
+        buf_desc[1] = 1; // D3D12_SRV_DIMENSION_BUFFER
+        assert!(view_is_buffer_for_null(dangling, Some(&buf_desc), Some(false)));
     }
 
     /// Only a sampler's records are taken for one in a heap of views.

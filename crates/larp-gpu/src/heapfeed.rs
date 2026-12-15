@@ -358,10 +358,55 @@ fn can_coalesce_span(
     }
 }
 
+/// Maximum number of trailing queued copies inspected for 100%-covered overwrite
+/// deduplication within the same unsent batch (v0.8 Wave 2.3, Invariant #1:
+/// never bridges gaps and never touches `cards_own`).
+const DEDUP_TAIL_WINDOW: usize = 4;
+
+/// Count of redundant queued copies dropped because a later copy in the same
+/// unsent batch 100% covers their destination range `[at, at + len)`.
+static DEDUPED_OVERWRITES: AtomicU64 = AtomicU64::new(0);
+
+/// Drops any entry in the last `DEDUP_TAIL_WINDOW` slots of `queued` whose
+/// destination `[prev.at, prev.at + prev.len)` is 100% covered by the incoming
+/// `[at, at + len)` (which will run strictly last in this batch), notifying
+/// `on_drop(arena, pieces)` so `Staging` never leaks `waiting` cuts.
+fn dedup_overwritten_tail<T>(
+    queued: &mut Vec<T>,
+    at: u64,
+    len: u64,
+    span_of: impl Fn(&T) -> (Option<usize>, u64, u64, u32),
+    mut on_drop: impl FnMut(Option<usize>, u32),
+) -> usize {
+    let Some(new_end) = at.checked_add(len) else {
+        return 0;
+    };
+    let floor = queued.len().saturating_sub(DEDUP_TAIL_WINDOW);
+    let mut dropped = 0usize;
+    let mut i = queued.len();
+    while i > floor {
+        i -= 1;
+        let (prev_arena, prev_at, prev_len, prev_pieces) = span_of(&queued[i]);
+        // Only drop arena-backed cuts (standalone buffers stay untouched to avoid
+        // COM retirement inside the feed lock) and ONLY when 100% covered.
+        if prev_arena.is_some()
+            && let Some(prev_end) = prev_at.checked_add(prev_len)
+            && at <= prev_at
+            && new_end >= prev_end
+        {
+            queued.remove(i);
+            on_drop(prev_arena, prev_pieces);
+            dropped += 1;
+        }
+    }
+    dropped
+}
+
 impl Feed {
     /// Appends a queued copy, coalescing with the previous entry when both
     /// come from the same staging arena and touch contiguously in both upload
-    /// offset and card-buffer destination.
+    /// offset and card-buffer destination, or dropping fully overwritten tail
+    /// entries within the same unsent batch.
     fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
         if let Some(prev) = self.queued.last_mut()
             && prev.buffer == buffer
@@ -371,6 +416,16 @@ impl Feed {
             prev.len = merged_len;
             prev.pieces += 1;
             return;
+        }
+        let dropped = dedup_overwritten_tail(
+            &mut self.queued,
+            at,
+            len,
+            |q| (q.arena, q.at, q.len, q.pieces),
+            |prev_arena, prev_pieces| self.staging.discard(prev_arena, prev_pieces),
+        );
+        if dropped > 0 {
+            DEDUPED_OVERWRITES.fetch_add(dropped as u64, Ordering::Relaxed);
         }
         let was_empty = self.queued.is_empty();
         self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1 });
@@ -2026,6 +2081,58 @@ mod tests {
         assert_eq!(waiting, [0, 0]);
         assert_eq!(taken_per_arena, cuts_per_arena);
         assert_eq!(taken_none, standalone_cuts);
+    }
+
+    #[test]
+    fn dedup_overwritten_tail_drops_fully_covered_entries_and_releases_arena_waiting() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Entry {
+            arena: Option<usize>,
+            at: u64,
+            len: u64,
+            pieces: u32,
+            tag: u8,
+        }
+        let mut waiting = [0u32; 2];
+        let mut queued: Vec<Entry> = Vec::new();
+        let mut push = |arena: Option<usize>, at: u64, len: u64, pieces: u32, tag: u8| {
+            if let Some(a) = arena {
+                waiting[a] += pieces;
+            }
+            dedup_overwritten_tail(
+                &mut queued,
+                at,
+                len,
+                |e| (e.arena, e.at, e.len, e.pieces),
+                |a, p| {
+                    if let Some(idx) = a {
+                        waiting[idx] = waiting[idx].checked_sub(p).expect("no underflow");
+                    }
+                },
+            );
+            queued.push(Entry { arena, at, len, pieces, tag });
+        };
+
+        // Entry 0: [100, 200) arena 0 (3 pieces)
+        push(Some(0), 100, 100, 3, 1);
+        // Entry 1: [250, 350) arena 1 (1 piece) — partial overlap later, must survive!
+        push(Some(1), 250, 100, 1, 2);
+        // Entry 2: [120, 180) standalone buffer (`arena: None`) — must never be dropped.
+        push(None, 120, 60, 1, 3);
+        // Incoming [80, 300): 100% covers Entry 0 ([100, 200)), only partially overlaps Entry 1 ([250, 350)),
+        // and skips Entry 2 because `arena: None`.
+        push(Some(0), 80, 220, 1, 4);
+
+        assert_eq!(
+            queued,
+            vec![
+                Entry { arena: Some(1), at: 250, len: 100, pieces: 1, tag: 2 },
+                Entry { arena: None, at: 120, len: 60, pieces: 1, tag: 3 },
+                Entry { arena: Some(0), at: 80, len: 220, pieces: 1, tag: 4 },
+            ]
+        );
+        // Arena 0's 3 discarded pieces were released immediately; only live queued pieces remain.
+        assert_eq!(waiting, [1, 1]);
     }
 
     #[test]

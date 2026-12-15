@@ -1667,6 +1667,7 @@ fn spawn_tier1_background(tier1: Vec<Arc<Pending>>) {
     let spawned = std::thread::Builder::new()
         .name("larp-pipelines-tier1".into())
         .spawn(move || {
+            crate::host::background_thread();
             set_tier1_ecoqos_priority();
             let mut processed = 0u64;
             for p in tier1 {

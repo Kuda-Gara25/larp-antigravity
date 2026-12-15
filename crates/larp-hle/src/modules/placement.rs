@@ -272,12 +272,78 @@ fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
     }
 }
 
+/// Number of physical cores of the host's fastest efficiency class (e.g. `6`
+/// P-Cores on Intel i7-12650H), or `None` if the host does not describe its cores.
+pub fn fast_physical_cores() -> Option<usize> {
+    static COUNT: OnceLock<Option<usize>> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        let cores = classed_cores().ok()?;
+        let fastest = cores.iter().map(|core| core.0).max()?;
+        let n = cores.iter().filter(|core| core.0 == fastest).count();
+        (n > 0).then_some(n)
+    })
+}
+
+/// Parses `LARP_BG_ECORES` (default ON unless `0`/`off`/`false`/`no`).
+fn parse_bg_ecores(raw: Option<&str>) -> bool {
+    match raw.map(|v| v.trim().to_ascii_lowercase()) {
+        Some(v) if matches!(v.as_str(), "0" | "off" | "false" | "no") => false,
+        _ => true,
+    }
+}
+
+/// Computes the E-Core logical CPU mask (`allowed & !fast`) for background
+/// threads when hybrid cores exist with at least 2 non-fast logical CPUs.
+fn compute_ecore_mask(allowed: u64, fast: u64) -> Option<usize> {
+    let e_cores = allowed & !fast;
+    (fast != 0 && e_cores.count_ones() >= 2).then_some(e_cores as usize)
+}
+
+fn bg_ecore_mask() -> Option<usize> {
+    static BG_MASK: OnceLock<Option<usize>> = OnceLock::new();
+    *BG_MASK.get_or_init(|| {
+        if !parse_bg_ecores(std::env::var("LARP_BG_ECORES").ok().as_deref()) {
+            tracing::info!("thread placement: LARP_BG_ECORES=0; background threads stay unpinned");
+            return None;
+        }
+        let fast = bound_to()? as u64;
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        if get(process, &mut allowed, &mut system) == 0 {
+            return None;
+        }
+        let mask = compute_ecore_mask(allowed as u64, fast)?;
+        tracing::info!(
+            ecores = listed(mask as u64),
+            "thread placement: background threads (telemetry, tier-1 prewarm, blob writer, COM reaper) steered to E-Cores via SetThreadSelectedCpuSetMasks"
+        );
+        Some(mask)
+    })
+}
+
+/// Soft-steers the calling background thread onto the host's E-Cores (when the
+/// host is hybrid with >= 2 E-Core logical CPUs and `LARP_BG_ECORES != 0`) so
+/// P-Cores stay dedicated to the title, subrender workers, and frame relay.
+pub fn bind_background_thread() {
+    let Some(mask) = bg_ecore_mask() else { return };
+    if let Some(set_soft) = soft_cpuset_fn() {
+        let affinity = GroupAffinity {
+            mask,
+            group: 0,
+            reserved: [0; 3],
+        };
+        let _ = set_soft(current_thread(), &affinity, 1);
+    }
+}
+
 /// Reads the mode and, in [`Mode::Fast`], which processors threads are
-/// bound to, and has the layer's frame threads bound as they start. Called
-/// once, before any title code runs.
+/// bound to, and has the layer's frame and background threads bound as they
+/// start. Called once, before any title code runs.
 pub fn start() {
     if bound_to().is_some() {
         larp_gpu::on_frame_thread(frame_thread);
+        larp_gpu::on_background_thread(bind_background_thread);
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
     }
@@ -748,5 +814,19 @@ mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+    }
+
+    #[test]
+    fn bg_ecore_mask_selects_non_fast_cores_when_at_least_two_exist() {
+        // Intel i7-12650H: 12 P-Core logical CPUs (0..11 = 0x0FFF) + 4 E-Cores (12..15 = 0xF000).
+        assert_eq!(super::compute_ecore_mask(0xFFFF, 0x0FFF), Some(0xF000));
+        // Uniform CPU (no E-Cores): None.
+        assert_eq!(super::compute_ecore_mask(0xFFFF, 0xFFFF), None);
+        // Only 1 E-Core logical CPU: avoid bottlenecking background I/O on a single thread.
+        assert_eq!(super::compute_ecore_mask(0x1FFF, 0x0FFF), None);
+        assert!(super::parse_bg_ecores(None));
+        assert!(super::parse_bg_ecores(Some("1")));
+        assert!(!super::parse_bg_ecores(Some("0")));
+        assert!(!super::parse_bg_ecores(Some("off")));
     }
 }

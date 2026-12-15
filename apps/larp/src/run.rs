@@ -235,6 +235,9 @@ pub fn run(
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
+    // Install viewport camera source unconditionally (idempotent) so sniper-scope
+    // FOV detection in `larp_hle::mousehook` stays live even with upscaler/FG off.
+    crate::hooks::camera_source(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());

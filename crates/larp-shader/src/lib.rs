@@ -97,4 +97,5 @@ pub const SWITCHES: &[&str] = &[
     "LARP_NATIVE_F16",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_USER_ZERO_ALL_GFX",
 ];

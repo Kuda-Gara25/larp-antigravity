@@ -149,9 +149,9 @@ fn inst_key_hash(insts: &[Inst], types: &[TypeDef], i: u32, fast_math: bool) -> 
     match &inst.op {
         Op::Bin(op, a, b) => {
             // Integer sums, products and bit operations whichever way round;
-            // float sums and products commute only under opt-in FAST_MATH.
+            // float/half sums and products commute only under opt-in FAST_MATH.
             let is_int = matches!(types[inst.ty.0 as usize], TypeDef::Int(_));
-            let is_float = matches!(types[inst.ty.0 as usize], TypeDef::Float);
+            let is_float = matches!(types[inst.ty.0 as usize], TypeDef::Float | TypeDef::Half);
             let commutes = (is_int && matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor))
                 || (fast_math && is_float && matches!(op, Bin::Add | Bin::Mul));
             let (a, b) = if commutes && b < a { (*b, *a) } else { (*a, *b) };
@@ -221,12 +221,12 @@ fn inst_key_eq(insts: &[Inst], types: &[TypeDef], a_idx: u32, b_idx: u32, fast_m
             let c1 = (matches!(types[ia.ty.0 as usize], TypeDef::Int(_))
                 && matches!(op1, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor))
                 || (fast_math
-                    && matches!(types[ia.ty.0 as usize], TypeDef::Float)
+                    && matches!(types[ia.ty.0 as usize], TypeDef::Float | TypeDef::Half)
                     && matches!(op1, Bin::Add | Bin::Mul));
             let c2 = (matches!(types[ib.ty.0 as usize], TypeDef::Int(_))
                 && matches!(op2, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor))
                 || (fast_math
-                    && matches!(types[ib.ty.0 as usize], TypeDef::Float)
+                    && matches!(types[ib.ty.0 as usize], TypeDef::Float | TypeDef::Half)
                     && matches!(op2, Bin::Add | Bin::Mul));
             let (x1, y1) = if c1 && y1 < x1 { (*y1, *x1) } else { (*x1, *y1) };
             let (x2, y2) = if c2 && y2 < x2 { (*y2, *x2) } else { (*x2, *y2) };
@@ -525,13 +525,19 @@ impl Module {
     pub(crate) fn optimise(&mut self, passes: u32) {
         let mut cached_tree: Option<Tree> = None;
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | LICM | FAST_MATH) != 0 {
-            let effects = self.effects();
+            let mut effects = self.effects();
             for _ in 0..4 {
                 let mut changed = if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | FAST_MATH) != 0 {
                     self.merge(passes, &effects, &mut cached_tree)
                 } else {
                     false
                 };
+                if passes & (FOLD | FAST_MATH) != 0
+                    && self.fuse_ops(passes & FOLD != 0, passes & FAST_MATH != 0)
+                {
+                    effects = self.effects();
+                    changed = true;
+                }
                 if passes & FOLD != 0 && self.prune() {
                     cached_tree = None;
                     changed = true;
@@ -839,6 +845,233 @@ impl Module {
         }
     }
 
+    fn half_k(&self, v: V) -> Option<u16> {
+        let V::Const(c) = v else { return None };
+        let (ty, val) = &self.consts[c as usize];
+        if !matches!(self.types[ty.0 as usize], TypeDef::Half) {
+            return None;
+        }
+        match val {
+            Const::Float(bits) => Some(*bits as u16),
+            _ => None,
+        }
+    }
+
+    /// Wave 3.2 (`BITFIELD_FUSE` & `FMA_FUSE`):
+    /// - `BITFIELD_FUSE` (bit-exact, runs under `FOLD`): folds single-use
+    ///   `And(LShr(x, k_shift), (1 << width) - 1)` on `i32` (with `k_shift > 0`,
+    ///   `width >= 1`, `k_shift + width <= 32`) into `dx.op.tertiary.i32` `Ubfe` (opcode 54).
+    /// - `FMA_FUSE` (scoped under `FAST_MATH` on non-denylist shaders — Invariant #3):
+    ///   folds same-block single-use `Add(Mul(a, b), c)` / `Add(c, Mul(a, b))` and
+    ///   `Sub(Mul(a, b), finite_const)` on `f32` and `half` into `dx.op.tertiary.f32/.f16`
+    ///   `FMad` (opcode 46).
+    fn fuse_ops(&mut self, bitfield_fuse: bool, fma_fuse: bool) -> bool {
+        if (!bitfield_fuse && !fma_fuse) || self.blocks.is_empty() {
+            return false;
+        }
+        let n_insts = self.insts.len();
+        let mut uses = vec![0u32; n_insts];
+        let mut def_block = vec![usize::MAX; n_insts];
+        for (b_idx, blk) in self.blocks.iter().enumerate() {
+            for &p in &blk.phis {
+                def_block[p as usize] = b_idx;
+                for_each_operand(&self.insts[p as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        uses[u as usize] = uses[u as usize].saturating_add(1);
+                    }
+                });
+            }
+            for &i in &blk.body {
+                def_block[i as usize] = b_idx;
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        uses[u as usize] = uses[u as usize].saturating_add(1);
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(u), _, _)) = blk.term {
+                uses[u as usize] = uses[u as usize].saturating_add(1);
+            }
+        }
+
+        let mut changed = false;
+        let mut ubfe_fn: Option<u32> = None;
+        let mut fmad_f32_fn: Option<u32> = None;
+        let mut fmad_f16_fn: Option<u32> = None;
+
+        for b_idx in 0..self.blocks.len() {
+            let body_len = self.blocks[b_idx].body.len();
+            for pos in 0..body_len {
+                let i = self.blocks[b_idx].body[pos];
+                let ty = self.insts[i as usize].ty;
+                let op_copy = match self.insts[i as usize].op {
+                    Op::Bin(op, a, b) => (op, a, b),
+                    _ => continue,
+                };
+                let (op, a, b) = op_copy;
+
+                // 1. BITFIELD_FUSE: (x >> k_shift) & ((1 << width) - 1) -> Ubfe(width, k_shift, x)
+                if bitfield_fuse
+                    && op == Bin::And
+                    && self.int_bits(ty) == Some(32)
+                {
+                    let try_pair = |lhs: V, rhs: V| -> Option<(u32, u32, u32, V)> {
+                        let (_, mask_val) = self.int_k(rhs)?;
+                        let m = mask_val as u32;
+                        if m == 0 || m == u32::MAX || (m & m.wrapping_add(1)) != 0 {
+                            return None;
+                        }
+                        let width = m.count_ones();
+                        let V::Inst(shr_i) = lhs else { return None };
+                        if uses[shr_i as usize] != 1 {
+                            return None;
+                        }
+                        let Op::Bin(Bin::LShr, x, sh_v) = self.insts[shr_i as usize].op else {
+                            return None;
+                        };
+                        let (_, sh_val) = self.int_k(sh_v)?;
+                        let k_shift = u32::try_from(sh_val).ok()?;
+                        if k_shift == 0 || k_shift.checked_add(width)? > 32 {
+                            return None;
+                        }
+                        Some((shr_i, width, k_shift, x))
+                    };
+                    if let Some((shr_i, width, k_shift, x)) =
+                        try_pair(a, b).or_else(|| try_pair(b, a))
+                    {
+                        let i32t = self.int(32);
+                        let fn_id = *ubfe_fn.get_or_insert_with(|| {
+                            self.ensure_dx_op_fn(
+                                "tertiary.i32",
+                                i32t,
+                                &[i32t, i32t, i32t],
+                                Attr::ReadNone,
+                            )
+                        });
+                        let op_v = self.i32(52); // DXIL Ubfe = 52 (51=Ibfe, 52=Ubfe, 53=Bfi, 54=Dot2)
+                        let w_v = self.i32(width);
+                        let sh_v = self.i32(k_shift);
+                        self.insts[i as usize].op = Op::Call(fn_id, vec![op_v, w_v, sh_v, x]);
+                        uses[shr_i as usize] = 0;
+                        changed = true;
+                        continue;
+                    }
+                }
+
+                // 2. FMA_FUSE (scoped under FAST_MATH, non-denylist):
+                //    Add(Mul(ma, mb), c) / Add(c, Mul(ma, mb)) / Sub(Mul(ma, mb), k) -> FMad(ma, mb, c)
+                if fma_fuse
+                    && matches!(self.types[ty.0 as usize], TypeDef::Float | TypeDef::Half)
+                    && matches!(op, Bin::Add | Bin::Sub)
+                {
+                    let is_half = matches!(self.types[ty.0 as usize], TypeDef::Half);
+                    let match_mul = |v: V| -> Option<(u32, V, V)> {
+                        let V::Inst(mi) = v else { return None };
+                        if uses[mi as usize] != 1 || def_block[mi as usize] != b_idx {
+                            return None;
+                        }
+                        if self.insts[mi as usize].ty != ty {
+                            return None;
+                        }
+                        match self.insts[mi as usize].op {
+                            Op::Bin(Bin::Mul, ma, mb) => Some((mi, ma, mb)),
+                            _ => None,
+                        }
+                    };
+                    let fused = if op == Bin::Add {
+                        match_mul(a)
+                            .map(|(mi, ma, mb)| (mi, ma, mb, b))
+                            .or_else(|| match_mul(b).map(|(mi, ma, mb)| (mi, ma, mb, a)))
+                    } else if let Some((mi, ma, mb)) = match_mul(a) {
+                        if is_half {
+                            self.half_k(b).filter(|&bits| (bits & 0x7C00) != 0x7C00).map(|bits| {
+                                let neg_k = self.f16(bits ^ 0x8000);
+                                (mi, ma, mb, neg_k)
+                            })
+                        } else {
+                            self.float_k(b).filter(|x| x.is_finite()).map(|x| {
+                                let neg_k = self.f32((-x).to_bits());
+                                (mi, ma, mb, neg_k)
+                            })
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((mi, ma, mb, addend)) = fused {
+                        let fn_id = if is_half {
+                            let ht = self.half();
+                            *fmad_f16_fn.get_or_insert_with(|| {
+                                self.ensure_dx_op_fn(
+                                    "tertiary.f16",
+                                    ht,
+                                    &[ht, ht, ht],
+                                    Attr::ReadNone,
+                                )
+                            })
+                        } else {
+                            let ft = self.float();
+                            *fmad_f32_fn.get_or_insert_with(|| {
+                                self.ensure_dx_op_fn(
+                                    "tertiary.f32",
+                                    ft,
+                                    &[ft, ft, ft],
+                                    Attr::ReadNone,
+                                )
+                            })
+                        };
+                        let op_v = self.i32(46);
+                        self.insts[i as usize].op = Op::Call(fn_id, vec![op_v, ma, mb, addend]);
+                        uses[mi as usize] = 0;
+                        FAST_MATH_SIMPLIFIED.fetch_add(1, Ordering::Relaxed);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    fn simplify_half_bin(&mut self, op: Bin, a: V, b: V) -> Option<V> {
+        let (ka, kb) = (self.half_k(a), self.half_k(b));
+        let is_zero = |h: u16| (h & 0x7FFF) == 0;
+        let is_one = |h: u16| h == 0x3C00;
+        match (op, ka, kb) {
+            (Bin::Add, _, Some(y)) if is_zero(y) => {
+                FAST_MATH_SIMPLIFIED.fetch_add(1, Ordering::Relaxed);
+                Some(a)
+            }
+            (Bin::Add, Some(x), _) if is_zero(x) => {
+                FAST_MATH_SIMPLIFIED.fetch_add(1, Ordering::Relaxed);
+                Some(b)
+            }
+            (Bin::Sub, _, Some(y)) if is_zero(y) => {
+                FAST_MATH_SIMPLIFIED.fetch_add(1, Ordering::Relaxed);
+                Some(a)
+            }
+            (Bin::Mul, _, Some(y)) if is_one(y) => {
+                FAST_MATH_SIMPLIFIED.fetch_add(1, Ordering::Relaxed);
+                Some(a)
+            }
+            (Bin::Mul, Some(x), _) if is_one(x) => {
+                FAST_MATH_SIMPLIFIED.fetch_add(1, Ordering::Relaxed);
+                Some(b)
+            }
+            (Bin::Mul, _, Some(y)) if is_zero(y) => {
+                FAST_MATH_SIMPLIFIED.fetch_add(1, Ordering::Relaxed);
+                Some(self.f16(0))
+            }
+            (Bin::Mul, Some(x), _) if is_zero(x) => {
+                FAST_MATH_SIMPLIFIED.fetch_add(1, Ordering::Relaxed);
+                Some(self.f16(0))
+            }
+            (Bin::SDiv, _, Some(y)) if is_one(y) => {
+                FAST_MATH_SIMPLIFIED.fetch_add(1, Ordering::Relaxed);
+                Some(a)
+            }
+            _ => None,
+        }
+    }
+
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
@@ -849,6 +1082,13 @@ impl Module {
                 if matches!(self.types[ty.0 as usize], TypeDef::Float) {
                     return if fast_math {
                         self.simplify_float_bin(i, op, a, b, changed)
+                    } else {
+                        None
+                    };
+                }
+                if matches!(self.types[ty.0 as usize], TypeDef::Half) {
+                    return if fast_math {
+                        self.simplify_half_bin(op, a, b)
                     } else {
                         None
                     };
@@ -1019,12 +1259,19 @@ impl Module {
                         }
                         let V::Const(c) = x else { return None };
                         let to_float = matches!(self.types[ty.0 as usize], TypeDef::Float);
+                        let to_half = matches!(self.types[ty.0 as usize], TypeDef::Half);
                         match self.consts[c as usize].1 {
                             Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
                                 Some(self.f32(bits as u32))
                             }
+                            Const::Int(bits) if to_half && self.int_bits(from) == Some(16) => {
+                                Some(self.f16(bits as u16))
+                            }
                             Const::Float(bits) if self.int_bits(ty) == Some(32) => {
                                 Some(self.int_const(ty, i64::from(bits as i32)))
+                            }
+                            Const::Float(bits) if self.int_bits(ty) == Some(16) => {
+                                Some(self.int_const(ty, i64::from(bits as i16)))
                             }
                             _ => None,
                         }
@@ -1145,9 +1392,14 @@ impl Module {
             return true;
         }
         // The handle's binding: (first, last, space, class), class 0 an SRV.
+        // Matches both `annotateHandle(createHandleFromBinding(...))` and direct
+        // `createHandleFromBinding(...)` so immutable host tables (`t252`/`t253`/`t255`)
+        // are always dominator-tree GVN'd across branches (`DOM_TABLE_CSE`).
         let binding = || -> Option<bool> {
-            let annotated = call(*args.get(1)?, ff.annotate)?;
-            let made = call(*annotated.get(1)?, ff.binding)?;
+            let handle = *args.get(1)?;
+            let made = call(handle, ff.annotate)
+                .and_then(|annotated| call(*annotated.get(1)?, ff.binding))
+                .or_else(|| call(handle, ff.binding))?;
             let V::Const(bind) = *made.get(1)? else {
                 return None;
             };
@@ -2788,6 +3040,157 @@ mod tests {
         println!(
             "200 large shaders (Shader::op+opt+write+md5): {:.2}ms ({big_bytes} bytes)",
             elapsed_big.as_secs_f64() * 1e3
+        );
+    }
+
+    #[test]
+    fn wave32_bitfield_fuse_fma_fuse_and_dom_table_cse_transform_and_validate() {
+        use crate::emit::shader::{SLOT_SHIFTS, Shader, flags};
+
+        // 1. BITFIELD_FUSE + FMA_FUSE (f32 & half) + DOM_TABLE_CSE across branches
+        //    in a complete DXIL compute shader validated by dxil.dll!
+        let mut s = Shader::new(false);
+        s.flags |= flags::LOW_PRECISION | flags::NATIVE_LOW_PRECISION;
+        s.threads = Some([64, 1, 1]);
+        let entry = s.entry;
+        let then_b = s.m.new_block();
+        let merge_b = s.m.new_block();
+
+        let h_srv = s.root_srv_handle(0);
+        let h_uav = s.root_uav_handle(1);
+        // Host immutable table t253 (SLOT_SHIFTS in ROOT_CBV_SPACE, class 0 SRV).
+        let h_shifts = s.root_srv_handle(SLOT_SHIFTS);
+
+        let undef = s.m.undef(s.t.i32);
+        let mask15 = s.m.i8(15);
+        let four = s.m.i32(4);
+        let zero = s.m.i32(0);
+        let res_i32 = s.m.named_struct(
+            "dx.types.ResRet.i32",
+            vec![s.t.i32, s.t.i32, s.t.i32, s.t.i32, s.t.i32],
+        );
+
+        // Load inputs from root SRV + host table t253 in entry block.
+        let src = s.op(entry, "rawBufferLoad.i32", Attr::ReadOnly, res_i32, 139, &[h_srv, zero, undef, mask15, four]);
+        let raw_u = s.m.extract(entry, src, 0);
+        let a_i = s.m.extract(entry, src, 1);
+        let b_i = s.m.extract(entry, src, 2);
+        let c_i = s.m.extract(entry, src, 3);
+
+        // BITFIELD_FUSE candidate: (raw_u >> 8) & 0xFF -> Ubfe(width=8, offset=8, raw_u)
+        let k8 = s.m.i32(8);
+        let kff = s.m.i32(0xFF);
+        let shifted = s.m.bin(entry, Bin::LShr, raw_u, k8);
+        let extracted = s.m.bin(entry, Bin::And, shifted, kff);
+
+        // FMA_FUSE (f32) candidate: (a * b) + c -> FMad(a, b, c) under FAST_MATH
+        let af = s.m.cast(entry, Cast::Bitcast, a_i, s.t.f32);
+        let bf = s.m.cast(entry, Cast::Bitcast, b_i, s.t.f32);
+        let cf = s.m.cast(entry, Cast::Bitcast, c_i, s.t.f32);
+        let prod = s.m.bin(entry, Bin::Mul, af, bf);
+        let fma_r = s.m.bin(entry, Bin::Add, prod, cf);
+        let fma_i = s.m.cast(entry, Cast::Bitcast, fma_r, s.t.i32);
+
+        // FMA_FUSE (half) candidate: (ah * bh) + ch -> dx.op.tertiary.f16 FMad
+        let i16t = s.m.int(16);
+        let ht = s.m.half();
+        let a16 = s.m.cast(entry, Cast::Trunc, a_i, i16t);
+        let b16 = s.m.cast(entry, Cast::Trunc, b_i, i16t);
+        let c16 = s.m.cast(entry, Cast::Trunc, c_i, i16t);
+        let ah = s.m.cast(entry, Cast::Bitcast, a16, ht);
+        let bh = s.m.cast(entry, Cast::Bitcast, b16, ht);
+        let ch = s.m.cast(entry, Cast::Bitcast, c16, ht);
+        let hprod = s.m.bin(entry, Bin::Mul, ah, bh);
+        let hfma = s.m.bin(entry, Bin::Add, hprod, ch);
+        let h16 = s.m.cast(entry, Cast::Bitcast, hfma, i16t);
+        let h32 = s.m.cast(entry, Cast::ZExt, h16, s.t.i32);
+
+        // First load from immutable host table t253 in entry block.
+        let t_load1 = s.op(entry, "rawBufferLoad.i32", Attr::ReadOnly, res_i32, 139, &[h_shifts, zero, undef, mask15, four]);
+        let t_x1 = s.m.extract(entry, t_load1, 0);
+
+        // Store to UAV in entry block (proves stores_to_buffers() == true).
+        s.op(entry, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[h_uav, zero, undef, extracted, fma_i, h32, t_x1, mask15, four]);
+
+        // Branch into dominated `then_b` and repeat the EXACT same t253 load + extract.
+        let cond = s.m.cmp(entry, pred::NE, raw_u, zero);
+        s.m.terminate(entry, Term::CondBr(cond, then_b, merge_b));
+
+        let t_load2 = s.op(then_b, "rawBufferLoad.i32", Attr::ReadOnly, res_i32, 139, &[h_shifts, zero, undef, mask15, four]);
+        let t_x2 = s.m.extract(then_b, t_load2, 0);
+        let off4 = s.m.i32(16);
+        s.op(then_b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[h_uav, off4, undef, t_x2, t_x2, t_x2, t_x2, mask15, four]);
+        s.m.terminate(then_b, Term::Br(merge_b));
+        s.m.terminate(merge_b, Term::Ret);
+
+        s.m.optimise(ALL | FAST_MATH);
+
+        // Verify BITFIELD_FUSE emitted Ubfe (54), FMA_FUSE emitted FMad (46) for f32 & f16,
+        // and DOM_TABLE_CSE collapsed the duplicate t253 load across entry -> then_b.
+        let mut ubfe_calls = 0usize;
+        let mut fmad_f32_calls = 0usize;
+        let mut fmad_f16_calls = 0usize;
+        let mut raw_loads = 0usize;
+        for blk in &s.m.blocks {
+            for &id in &blk.body {
+                if let Op::Call(f, args) = &s.m.insts[id as usize].op {
+                    let name = s.m.funcs[*f as usize].name.as_str();
+                    if name == "dx.op.tertiary.i32" && s.m.int_k(args[0]) == Some((32, 52)) {
+                        ubfe_calls += 1;
+                    } else if name == "dx.op.tertiary.f32" && s.m.int_k(args[0]) == Some((32, 46)) {
+                        fmad_f32_calls += 1;
+                    } else if name == "dx.op.tertiary.f16" && s.m.int_k(args[0]) == Some((32, 46)) {
+                        fmad_f16_calls += 1;
+                    } else if name == "dx.op.rawBufferLoad.i32" {
+                        raw_loads += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(ubfe_calls, 1, "BITFIELD_FUSE must emit 1 Ubfe(52)");
+        assert_eq!(fmad_f32_calls, 1, "FMA_FUSE must emit 1 f32 FMad(46)");
+        assert_eq!(fmad_f16_calls, 1, "FMA_FUSE must emit 1 f16 FMad(46)");
+        assert_eq!(raw_loads, 2, "DOM_TABLE_CSE must collapse duplicate t253 load (1 root SRV + 1 t253 = 2)");
+
+        // Finish DXIL container and verify with dxil.dll validator!
+        let mut dxil = s.finish();
+        #[cfg(windows)]
+        if let Ok(mut v) = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut dxil)
+                .expect("Wave 3.2 BITFIELD_FUSE + FMA_FUSE + DOM_TABLE_CSE DXIL must pass dxil.dll validation");
+        }
+    }
+
+    #[test]
+    fn fma_fuse_never_fires_without_fast_math() {
+        let mut m = Module::default();
+        let f32t = m.float();
+        let i32t = m.int(32);
+        let voidt = m.void();
+        let entry = m.new_block();
+        let fn_in = m.func_ty(f32t, vec![i32t]);
+        m.ptr(fn_in);
+        let get = m.function("dx.op.loadInput.f32", fn_in, Some(Attr::ReadNone), false);
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k2 = m.i32(2);
+        let a = m.call(entry, get, vec![k0]);
+        let b = m.call(entry, get, vec![k1]);
+        let c = m.call(entry, get, vec![k2]);
+        let prod = m.bin(entry, Bin::Mul, a, b);
+        let sum = m.bin(entry, Bin::Add, prod, c);
+        let fn_out = m.func_ty(voidt, vec![f32t]);
+        m.ptr(fn_out);
+        let put = m.function("dx.op.storeOutput.f32", fn_out, Some(Attr::NoUnwind), false);
+        m.call(entry, put, vec![sum]);
+        m.terminate(entry, Term::Ret);
+
+        m.optimise(ALL); // FAST_MATH NOT set (Invariant #3 / denylist behavior)
+        assert!(
+            !m.funcs.iter().any(|f| f.name == "dx.op.tertiary.f32"),
+            "FMA_FUSE must NOT fire when FAST_MATH is off"
         );
     }
 }

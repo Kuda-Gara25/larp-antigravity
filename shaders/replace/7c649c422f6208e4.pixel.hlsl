@@ -1,3 +1,4 @@
+// LARP_ENABLE_16BIT_TYPES
 // 7c649c422f6208e4, pixel: the final picture's full-screen pass: one triangle (vertex
 // program 7affbd5bbaa830f3, which stays the translation) over the 3840x2160 output, no depth test, no blend.
 // What the values mean is not read here; the arithmetic is the translation's, which is the console's.
@@ -1246,36 +1247,31 @@ void frag_main()
         _3782 = (0.003130800090730190277099609375f > _3740) ? asuint((_3744 || (_3740 == 0.0f)) ? 0.0f : _275) : asuint(mad(exp2((_3749 || (_3741 == 0.0f)) ? 0.0f : _273), _3735, _277));
         _3783 = (0.003130800090730190277099609375f > _3742) ? asuint((_3744 || (_3742 == 0.0f)) ? 0.0f : _276) : asuint(mad(exp2((_3749 || (_3743 == 0.0f)) ? 0.0f : _274), _3735, _277));
     }
-    float _3784 = asfloat(_3781);
-    precise float _278 = 0.514900028705596923828125f * _3784;
-    precise float _279 = 0.265399992465972900390625f * _3784;
-    precise float _280 = 0.02480000071227550506591796875f * _3784;
+    // Wave 3.3: native float16_t color-matrix, luma, and blue-noise dither tail
+    // (preserves exact 32-bit SV_Target output signature and binding interface).
+    float16_t3 _c_in = float16_t3(asfloat(_3781), asfloat(_3782), asfloat(_3783));
     float4 _3816 = CB4(1104);
     float _3820 = _3816.w;
     float2 _3830 = CB4(1120).xy;
-    float _3833 = asfloat(_3782);
     float4 _3852 = CB4(1152);
     float _3855 = _3852.z;
     float _3856 = _3852.w;
-    float _3858 = asfloat(_3783);
-    float _3859 = mad(0.1606999933719635009765625f, _3858, mad(0.324400007724761962890625f, _3833, _278));
-    float _3861 = mad(0.06419999897480010986328125f, _3858, mad(0.67040002346038818359375f, _3833, _279));
-    float _3863 = mad(0.85039997100830078125f, _3858, mad(0.1247999966144561767578125f, _3833, _280));
-    float _3875 = max_zero(_3861);
-    precise float _281 = 1.0f / max(0.00999999977648258209228515625f, _3859);
-    precise float _282 = (max_zero(_3863)) + _3875;
-    float _3881 = saturate(mad((_101 == 0.0f) ? 0.0f : _102, _3830.x, _3830.y));
+    float16_t _3859 = mad(float16_t(0.1607h), _c_in.z, mad(float16_t(0.3244h), _c_in.y, float16_t(0.5149h) * _c_in.x));
+    float16_t _3861 = mad(float16_t(0.0642h), _c_in.z, mad(float16_t(0.6704h), _c_in.y, float16_t(0.2654h) * _c_in.x));
+    float16_t _3863 = mad(float16_t(0.8504h), _c_in.z, mad(float16_t(0.1248h), _c_in.y, float16_t(0.0248h) * _c_in.x));
+    float _3875 = max_zero(float(_3861));
+    precise float _281 = 1.0f / max(0.00999999977648258209228515625f, float(_3859));
+    precise float _282 = (max_zero(float(_3863))) + _3875;
+    float16_t _3881 = float16_t(saturate(mad((_101 == 0.0f) ? 0.0f : _102, _3830.x, _3830.y)));
     float _3884 = mad(mad(_282, _281, 1.0f), 1.33000004291534423828125f, -1.67999994754791259765625f);
     precise float _283 = _3884 * _3875;
     float _3888 = ((_3884 == 0.0f) || (_3875 == 0.0f)) ? 0.0f : _283;
     precise float _284 = _3820 * _3888;
-    float _3892 = ((_3820 == 0.0f) || (_3888 == 0.0f)) ? 0.0f : _284;
-    precise float _285 = (-0.0f) - _3784;
-    precise float _286 = (-0.0f) - _3833;
-    precise float _287 = (-0.0f) - _3858;
-    float _3896 = mad(mad(_3892, _3816.x, _285), _3881, _3784);
-    float _3898 = mad(mad(_3892, _3816.y, _286), _3881, _3833);
-    float _3900 = mad(mad(_3892, _3816.z, _287), _3881, _3858);
+    float16_t _3892 = float16_t(((_3820 == 0.0f) || (_3888 == 0.0f)) ? 0.0f : _284);
+    float16_t3 _c_mix = mad(mad(_3892, float16_t3(_3816.xyz), -_c_in), _3881, _c_in);
+    float _3896 = float(_c_mix.x);
+    float _3898 = float(_c_mix.y);
+    float _3900 = float(_c_mix.z);
     uint _3972;
     uint _3973;
     uint _3974;
@@ -1302,19 +1298,15 @@ void frag_main()
         precise float _296 = _3855 * _293;
         precise float _297 = 1.0f / mad(_291, TEXCOORD.y, _3936);
         float4 _3962 = heap_tex2d(min(_9.Load(((_499 + 1056u) >> 5u) << 2u), NULL_SLOT)).Sample(_13, float2(mad((_3951 || (_292 == 0.0f)) ? 0.0f : _295, _297, _289), mad((_3951 || (_293 == 0.0f)) ? 0.0f : _296, _294, _288)));
-        precise float _298 = _3962.x - _3896;
-        precise float _299 = _3962.y - _3898;
-        precise float _300 = _3962.z - _3900;
-        _3972 = asuint(mad(_3856, _298, _3896));
-        _3973 = asuint(mad(_3856, _299, _3898));
-        _3974 = asuint(mad(_3856, _300, _3900));
+        float16_t3 _c_lut = mad(float16_t(_3856), float16_t3(_3962.xyz) - _c_mix, _c_mix);
+        _3972 = asuint(float(_c_lut.x));
+        _3973 = asuint(float(_c_lut.y));
+        _3974 = asuint(float(_c_lut.z));
     }
-    float3 _4053 = CB4(384).xyz;
-    float _4068 = asfloat(_3973);
-    precise float _301 = 0.7153999805450439453125f * _4068;
-    float _4071 = asfloat(_3972);
-    float _4073 = asfloat(_3974);
-    float _4074 = mad(0.07209999859333038330078125f, _4073, mad(0.2125000059604644775390625f, _4071, (_4068 == 0.0f) ? 0.0f : _301));
+    float16_t3 _4053 = float16_t3(CB4(384).xyz);
+    float16_t3 _c_fin = float16_t3(asfloat(_3972), asfloat(_3973), asfloat(_3974));
+    float16_t _4074_h = mad(float16_t(0.0721h), _c_fin.z, mad(float16_t(0.2125h), _c_fin.x, float16_t(0.7154h) * _c_fin.y));
+    float _4074 = float(_4074_h);
     uint _4075 = asuint(_4074);
     bool _4076 = asuint(asfloat(heap_bab(_4018).Load4(min(_4016, 2147483584u))).w) == 0u;
     float _4077 = mad(heap_tex2darr(_2680).Load(int4(uint3(63u & uint(gl_FragCoord.x), 63u & uint(gl_FragCoord.y), _2673), 0u)).x, 2.0f, -1.0f);
@@ -1332,35 +1324,17 @@ void frag_main()
         precise float _304 = _303 * _4090;
         _4096 = asuint(((_303 == 0.0f) || (_4090 == 0.0f)) ? 0.0f : _304);
     }
-    float _4097 = asfloat(_4096);
-    float _4098 = mad(_4053.x, _4097, _4071);
-    uint _4099 = asuint(_4098);
-    float _4100 = mad(_4053.y, _4097, _4068);
-    uint _4101 = asuint(_4100);
-    float _4102 = mad(_4053.z, _4097, _4073);
-    uint _4103 = asuint(_4102);
-    uint _4131;
-    uint _4132;
-    uint _4133;
-    uint _4134;
+    float16_t _4097 = float16_t(asfloat(_4096));
+    float16_t3 _c_out = mad(_4053, _4097, _c_fin);
     if (_4076)
     {
-        _4131 = asuint(saturate(_4098));
-        _4132 = asuint(saturate(_4074));
-        _4133 = asuint(saturate(_4100));
-        _4134 = asuint(saturate(_4102));
+        _c_out = saturate(_c_out);
+        _4074_h = saturate(_4074_h);
     }
-    else
-    {
-        _4131 = _4099;
-        _4132 = _4075;
-        _4133 = _4101;
-        _4134 = _4103;
-    }
-    SV_Target.x = asfloat(_4131);
-    SV_Target.y = asfloat(_4133);
-    SV_Target.z = asfloat(_4134);
-    SV_Target.w = asfloat(_4132);
+    SV_Target.x = float(_c_out.x);
+    SV_Target.y = float(_c_out.y);
+    SV_Target.z = float(_c_out.z);
+    SV_Target.w = float(_4074_h);
 }
 
 SPIRV_Cross_Output main(SPIRV_Cross_Input stage_input)

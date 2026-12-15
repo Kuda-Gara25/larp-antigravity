@@ -2538,9 +2538,42 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER && !matches!(r.backing, Backing::Handle(_))).then(|| (r.data().cast_const(), r.desc))
 }
 
-/// A buffer's host memory and size; `None` for textures.
+/// Sharded registry of live title buffer `Resource` object addresses (analogous to
+/// `textures()`), preventing any deferred/reaper path (`buffer_bytes`) from ever
+/// dereferencing a `Resource` after `ID3D12Resource::Release()` freed/decommitted it.
+const LIVE_BUFFER_SHARDS: usize = 64;
+static LIVE_BUFFERS: std::sync::OnceLock<[std::sync::Mutex<std::collections::HashSet<usize>>; LIVE_BUFFER_SHARDS]> =
+    std::sync::OnceLock::new();
+
+fn live_buffer_shard(addr: usize) -> &'static std::sync::Mutex<std::collections::HashSet<usize>> {
+    let shards = LIVE_BUFFERS.get_or_init(|| std::array::from_fn(|_| std::sync::Mutex::new(std::collections::HashSet::new())));
+    &shards[(addr >> 4) & (LIVE_BUFFER_SHARDS - 1)]
+}
+
+fn register_live_buffer(addr: usize) {
+    live_buffer_shard(addr)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(addr);
+}
+
+fn unregister_live_buffer(addr: usize) {
+    live_buffer_shard(addr)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&addr);
+}
+
+fn is_live_buffer(addr: usize) -> bool {
+    live_buffer_shard(addr)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&addr)
+}
+
+/// A buffer's host memory and size; `None` for textures or released resources.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
-    if this.is_null() {
+    if this.is_null() || !is_live_buffer(this as usize) {
         return None;
     }
     let r = resource(this);
@@ -2597,11 +2630,15 @@ fn hand_out_resource(
             object_changed(resource.data() as u64);
         }
     }
-    // A buffer at a piece's address (`crate::pieces`) is no title buffer:
-    // binds there are the piece's buffer's.
-    if desc.dimension == BUFFER && !crate::pieces::holds(resource.data() as u64, desc.width) {
+    // Track every live title buffer resource so `buffer_bytes` can never UAF a released pointer.
+    if desc.dimension == BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
-        crate::shadow::register(at, resource.data() as u64, desc.width);
+        register_live_buffer(at);
+        // A buffer at a piece's address (`crate::pieces`) is no title buffer:
+        // binds there are the piece's buffer's.
+        if !crate::pieces::holds(resource.data() as u64, desc.width) {
+            crate::shadow::register(at, resource.data() as u64, desc.width);
+        }
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
@@ -2640,8 +2677,10 @@ fn new_resource(
 
 impl Drop for Resource {
     fn drop(&mut self) {
-        // Out of the table of textures first: whoever looks at the ones in
-        // it does so under its lock.
+        // Out of the live tables first: whoever looks at resources does so under their locks.
+        if self.desc.dimension == BUFFER {
+            unregister_live_buffer(std::ptr::from_ref::<Resource>(self) as usize);
+        }
         if self.desc.dimension != BUFFER {
             textures().remove(&(std::ptr::from_ref::<Resource>(self) as usize));
             crate::texevents::object_released(std::ptr::from_ref::<Resource>(self).cast());

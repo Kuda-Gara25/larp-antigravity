@@ -1083,6 +1083,9 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
     crate::hud_virtual::frame_begins();
+    if let Some(cam) = camera() {
+        larp_hle::mousehook::note_camera_fov(cam.fov_degrees);
+    }
     original(token)
 }
 
@@ -1683,6 +1686,7 @@ fn camera() -> Option<larp_hle::dlssfg::Camera> {
         let record = base + v.table + index as usize * v.record;
         let matrix = ((record + v.camera) as *const [[f32; 4]; 4]).read_volatile();
         let [near, far, fov_degrees, aspect] = ((record + v.perspective) as *const [f32; 4]).read_volatile();
+        larp_hle::mousehook::note_camera_fov(fov_degrees);
         Some(larp_hle::dlssfg::Camera { matrix, near, far, fov_degrees, aspect })
     }
 }

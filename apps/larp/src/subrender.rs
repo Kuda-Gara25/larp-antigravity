@@ -619,20 +619,54 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
-/// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
-fn asked(most: usize) -> Option<usize> {
-    let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
-    };
-    match text.trim().parse::<usize>() {
-        Ok(n) if n == BUILT => None,
-        Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
-        _ => {
-            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
-            None
-        }
+fn env_async_compute_requested(raw: Option<&str>) -> bool {
+    raw.map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
+}
+
+/// Pure decision helper for the number of recording threads to patch in (`None`
+/// keeps the title's built-in 5 recording threads so True Async Compute stays
+/// enabled and `1 render + 5 workers = 6` map 1:1 onto 6 physical P-Cores).
+fn choose_workers(
+    env_val: Option<&str>,
+    async_asked: bool,
+    fast_pcores: Option<usize>,
+    most: usize,
+) -> Option<usize> {
+    if let Some(text) = env_val.map(str::trim).filter(|s| !s.is_empty()) {
+        return match text.parse::<usize>() {
+            Ok(n) if n == BUILT => None,
+            Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
+            _ => {
+                tracing::warn!(
+                    "recording threads: LARP_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}"
+                );
+                None
+            }
+        };
     }
+    if async_asked || fast_pcores.is_some_and(|n| n <= 6) {
+        return None;
+    }
+    (most > BUILT).then_some(most)
+}
+
+/// The recording threads to run, if more than the build's: what
+/// `LARP_SUBRENDER_WORKERS` asks for, else smart auto-selection (5 when
+/// `LARP_ASYNC_COMPUTE=1` or physical P-Cores `<= 6`, else `most`).
+fn asked(most: usize) -> Option<usize> {
+    let env_val = std::env::var("LARP_SUBRENDER_WORKERS").ok();
+    let async_asked = env_async_compute_requested(std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref());
+    let fast_pcores = larp_hle::modules::placement::fast_physical_cores();
+    let chosen = choose_workers(env_val.as_deref(), async_asked, fast_pcores, most);
+    if chosen.is_none() && env_val.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        tracing::info!(
+            fast_pcores = ?fast_pcores,
+            async_compute_asked = async_asked,
+            "recording threads: keeping title's {BUILT} workers (1:1 P-Core fit & True Async Compute enabled; set LARP_SUBRENDER_WORKERS=6..8 to override)"
+        );
+    }
+    chosen
 }
 
 /// Gives the title in the image at `base` the recording threads
@@ -795,4 +829,34 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     larp_gpu::queues::set_title_async_compute_disabled(true);
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{choose_workers, env_async_compute_requested};
+
+    #[test]
+    fn smart_worker_selection_keeps_five_for_six_pcore_or_async_compute_and_eight_for_large_desktop() {
+        // Explicit user overrides always win.
+        assert_eq!(choose_workers(Some("5"), false, Some(12), 8), None);
+        assert_eq!(choose_workers(Some("8"), true, Some(6), 8), Some(8));
+        assert_eq!(choose_workers(Some("6"), true, Some(6), 8), Some(6));
+        assert_eq!(choose_workers(Some("99"), false, Some(12), 8), None);
+
+        // Unset env: 6 P-Core hybrid laptop (i7-12650H) keeps 5 workers -> True Async Compute stays ON.
+        assert_eq!(choose_workers(None, false, Some(6), 8), None);
+        assert_eq!(choose_workers(None, true, Some(6), 8), None);
+
+        // Unset env: explicit LARP_ASYNC_COMPUTE=1 on 8+ P-Core CPU also keeps 5 workers so async compute works.
+        assert_eq!(choose_workers(None, true, Some(8), 8), None);
+
+        // Unset env: >=8 P-Core desktop without LARP_ASYNC_COMPUTE keeps 8 workers.
+        assert_eq!(choose_workers(None, false, Some(8), 8), Some(8));
+        assert_eq!(choose_workers(None, false, None, 8), Some(8));
+
+        assert!(env_async_compute_requested(Some("1")));
+        assert!(env_async_compute_requested(Some("true")));
+        assert!(!env_async_compute_requested(Some("0")));
+        assert!(!env_async_compute_requested(None));
+    }
 }

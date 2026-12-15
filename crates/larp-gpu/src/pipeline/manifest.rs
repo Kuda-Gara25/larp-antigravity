@@ -48,7 +48,7 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 39] = [
+const RUNTIME_ONLY: [&str; 45] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -78,6 +78,12 @@ const RUNTIME_ONLY: [&str; 39] = [
     "LARP_STAGE_EMPTY_VIEWS",
     "LARP_ASYNC_COMPUTE",
     "LARP_CORES",
+    "LARP_BG_ECORES",
+    "LARP_SUBRENDER_WORKERS",
+    "LARP_STREAM_CAT_FLOOR_MB",
+    "LARP_PAGER_YIELD",
+    "LARP_INDIRECT_CPU_FAST",
+    "LARP_SNIPER_SCOPE_SENS",
     "LARP_TELEMETRY_ECOQOS",
     "LARP_TELEMETRY_APPEND",
     "LARP_SENDPREP_PARTS",

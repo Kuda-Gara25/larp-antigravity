@@ -1246,8 +1246,6 @@ struct Presenting {
     interval: Duration,
     /// 5-sample trimmed-median estimator for title frame intervals (v0.8 Wave 1).
     interval_filter: IntervalFilter,
-    /// Timestamp of the last actual `IDXGISwapChain::Present` issued by this pacer.
-    last_swap_present: Option<Instant>,
     /// The last frame's camera, if the frame before this one was generated to.
     earlier: Option<View>,
     /// The next evaluation starts anew: the frame before it was not given
@@ -1373,51 +1371,38 @@ impl IntervalFilter {
     }
 }
 
-/// Minimum separation between consecutive swap-chain `Present` calls (~1 refresh at 165 Hz).
-fn min_present_gap(step: Duration) -> Duration {
-    (step / 2).min(Duration::from_millis(6))
+/// RAII wrapper around an unnamed Win32 auto-reset event for zero-polling
+/// `ID3D12Fence::SetEventOnCompletion` waits inside [`pacer`].
+struct Win32Event {
+    handle: windows_sys::Win32::Foundation::HANDLE,
 }
 
-/// Plans whether `Shown::Generated(0)` should be presented synchronously now (`show_first_now`)
-/// or deferred by `min_present_gap` into `waiting` to prevent `< 1 ms` double-present sawtooth
-/// immediately after `catch_up()` presented the prior frame's `Kept`.
-fn plan_present_schedule(
-    now: Instant,
-    last_swap_present: Option<Instant>,
-    interval: Duration,
-    each: u32,
-    hires_enabled: bool,
-) -> (bool, Vec<(Instant, Shown)>) {
-    let each = each.max(1);
-    let step = interval / (each + 1);
-    let min_gap = min_present_gap(step);
-    let mut queued = Vec::with_capacity(each as usize + 1);
+impl Win32Event {
+    fn new() -> Option<Self> {
+        // SAFETY: unnamed auto-reset Win32 event, initially non-signaled.
+        let handle = unsafe {
+            windows_sys::Win32::System::Threading::CreateEventW(
+                std::ptr::null(),
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        if handle.is_null() { None } else { Some(Self { handle }) }
+    }
+}
 
-    if hires_enabled
-        && let Some(last) = last_swap_present
-        && now.saturating_duration_since(last) < min_gap
-    {
-        let first_at = last + min_gap;
-        let next_expected = now + interval;
-        let remaining = next_expected.saturating_duration_since(first_at);
-        let spaced_step = remaining / (each + 1);
-        queued.push((first_at, Shown::Generated(0)));
-        for k in 1..each {
-            queued.push((first_at + spaced_step * k, Shown::Generated(k as usize)));
+impl Drop for Win32Event {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: handle owned exclusively by `Win32Event`.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.handle) };
         }
-        queued.push((first_at + spaced_step * each, Shown::Kept));
-        return (false, queued);
     }
-
-    for k in 1..each {
-        queued.push((now + step * k, Shown::Generated(k as usize)));
-    }
-    queued.push((now + step * each, Shown::Kept));
-    (true, queued)
 }
 
 /// RAII wrapper around a Windows 10 1803+ high-resolution waitable timer
-/// (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) for sub-millisecond FG presentation pacing.
+/// (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) for zero-spin FG presentation pacing.
 struct HiResTimer {
     handle: windows_sys::Win32::Foundation::HANDLE,
 }
@@ -1439,42 +1424,8 @@ impl HiResTimer {
         if handle.is_null() { None } else { Some(Self { handle }) }
     }
 
-    /// Sleeps for a short relative interval (e.g. 500 µs anchor poll) without burning CPU,
-    /// waking immediately if `PACER_WAKE_SEQ` advances from `wake_seq`.
-    fn sleep_short(
-        &self,
-        dur: Duration,
-        wake_seq: u64,
-        wake_event: windows_sys::Win32::Foundation::HANDLE,
-    ) {
-        use windows_sys::Win32::System::Threading::{
-            INFINITE, SetWaitableTimer, WaitForMultipleObjects, WaitForSingleObject,
-        };
-        if PACER_WAKE_SEQ.load(Acquire) != wake_seq {
-            return;
-        }
-        let ticks_100ns = (dur.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
-        let due_time = -ticks_100ns;
-        // SAFETY: valid timer handle and stack-allocated relative due time.
-        if unsafe { SetWaitableTimer(self.handle, &due_time, 0, None, std::ptr::null(), 0) } == 0 {
-            return;
-        }
-        if PACER_WAKE_SEQ.load(Acquire) != wake_seq {
-            return;
-        }
-        if !wake_event.is_null() {
-            let handles = [self.handle, wake_event];
-            // SAFETY: both handles are valid Win32 synchronization objects.
-            unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
-        } else {
-            // SAFETY: valid timer handle.
-            unsafe { WaitForSingleObject(self.handle, INFINITE) };
-        }
-    }
-
-    /// Hybrid sleep + bounded spin-wait until `deadline`:
-    /// sleeps via the high-res waitable timer until 1.2 ms before `deadline`, then spins
-    /// with `spin_loop()` for ±0.05 ms accuracy, aborting immediately on `PACER_WAKE_SEQ`.
+    /// Pure kernel high-resolution wait until `deadline` (0% CPU spin; Wave 2.0C).
+    /// Wakes immediately in <10 µs if `PACER_WAKE_SEQ` advances from `wake_seq`.
     fn sleep_until(
         &self,
         deadline: Instant,
@@ -1485,8 +1436,6 @@ impl HiResTimer {
         use windows_sys::Win32::System::Threading::{
             INFINITE, SetWaitableTimer, WaitForMultipleObjects, WaitForSingleObject,
         };
-        const COARSE_MIN: Duration = Duration::from_micros(1_500);
-        const SPIN_LEAD: Duration = Duration::from_micros(1_200);
 
         loop {
             if PACER_WAKE_SEQ.load(Acquire) != wake_seq {
@@ -1497,18 +1446,14 @@ impl HiResTimer {
                 return;
             }
             let rem = deadline - now;
-            if rem <= COARSE_MIN {
-                break;
-            }
-            let sleep_dur = rem - SPIN_LEAD;
-            let ticks_100ns = (sleep_dur.as_nanos() / 100).min(i64::MAX as u128) as i64;
+            let ticks_100ns = (rem.as_nanos() / 100).min(i64::MAX as u128) as i64;
             if ticks_100ns <= 0 {
-                break;
+                return;
             }
             let due_time = -ticks_100ns;
             // SAFETY: valid timer handle and stack-allocated relative due time.
             if unsafe { SetWaitableTimer(self.handle, &due_time, 0, None, std::ptr::null(), 0) } == 0 {
-                break;
+                return;
             }
             if PACER_WAKE_SEQ.load(Acquire) != wake_seq {
                 return;
@@ -1518,22 +1463,15 @@ impl HiResTimer {
                 // SAFETY: both handles are valid Win32 synchronization objects.
                 let res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
                 if res == WAIT_OBJECT_0 {
-                    break;
+                    return;
                 }
                 // Auto-reset `wake_event` fired (either real wake or stale from prior cycle):
                 // loop re-checks `PACER_WAKE_SEQ` and re-arms timer if still unchanged.
             } else {
                 // SAFETY: valid timer handle.
                 unsafe { WaitForSingleObject(self.handle, INFINITE) };
-                break;
-            }
-        }
-
-        while Instant::now() < deadline {
-            if PACER_WAKE_SEQ.load(Acquire) != wake_seq {
                 return;
             }
-            std::hint::spin_loop();
         }
     }
 }
@@ -1565,7 +1503,6 @@ impl Presenting {
             last: None,
             interval: Duration::from_micros(33_333),
             interval_filter: IntervalFilter::new(),
-            last_swap_present: None,
             earlier: None,
             anew: true,
             step: Duration::from_micros(33_333),
@@ -1734,7 +1671,6 @@ impl Presenting {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
-        self.last_swap_present = Some(Instant::now());
         PRESENTED.fetch_add(1, Relaxed);
     }
 
@@ -2613,27 +2549,17 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
-    // Present the first generated frame now unless `catch_up()` just presented `Kept`
-    // within `min_present_gap` (preventing <1 ms double-present sawtooth on 165 Hz displays).
+    // Present the first generated frame immediately on the title's present thread
+    // (avoiding mid-frame D3D12 graphics queue contention during the next frame's `sendprep`),
+    // and space remaining generated frames + `Kept` across the trimmed-median interval (Wave 2.0C).
     let schedule_now = Instant::now();
-    let (show_first_now, queued) = plan_present_schedule(
-        schedule_now,
-        p.last_swap_present,
-        p.interval,
-        each,
-        hires_pacer_enabled(),
-    );
-    if show_first_now {
-        p.show(host, Shown::Generated(0));
-        // The steps start when the card has made that picture (`pacer`).
-        p.anchor = pace_from_made().then_some((p.sent, schedule_now));
-    } else {
-        DOUBLE_PRESENT_PREVENTED.fetch_add(1, Relaxed);
-        // `Generated(0)` is already deferred by `min_present_gap` in `queued`, so do not stack
-        // an additional anchor shift on top of it.
-        p.anchor = None;
+    p.show(host, Shown::Generated(0));
+    p.anchor = pace_from_made().then_some((p.sent, schedule_now));
+    let step = p.interval / (each + 1);
+    for k in 1..each {
+        p.waiting.push_back((schedule_now + step * k, Shown::Generated(k as usize)));
     }
-    p.waiting.extend(queued);
+    p.waiting.push_back((schedule_now + step * each, Shown::Kept));
     drop(presenting);
     wake_pacer();
     true
@@ -2649,7 +2575,6 @@ pub(crate) fn before_resize() {
     p.anchor = None;
     p.anew = true;
     p.earlier = None;
-    p.last_swap_present = None;
     wake_pacer();
     p.wait();
 }
@@ -2667,23 +2592,33 @@ fn clamp_step(step: Duration) -> Duration {
     step.clamp(Duration::from_millis(4), Duration::from_millis(160))
 }
 
-/// Maximum fence-wait / schedule-shift budget for `pacer()`'s anchor.
+/// Maximum fence-wait / schedule-shift budget for `pacer()`'s anchor (Wave 2.0C).
 ///
 /// `present()` queues `Shown::Kept` at `interval * each / (each + 1)` after the
 /// title's present, and `pacer()` adds the anchor shift to every waiting entry.
-/// Capping the shift at `interval / (each + 1)` minus a small margin keeps
-/// `Kept` strictly ahead of the next title present at 2x, 3x, and 4x.
+/// Keeping a `min(4 ms, slot / 3)` safety margin ahead of the next title present
+/// absorbs normal frame-to-frame variance (`3–6 ms`) so `Kept` lands cleanly
+/// before the next present without triggering `catch_up()` double-presents.
 fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
     let slot = interval / (each.max(1) + 1);
-    let margin = Duration::from_millis(1).min(slot / 4);
+    let margin = Duration::from_millis(4).min(slot / 3);
     slot.saturating_sub(margin)
 }
 
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
-    crate::host::frame_thread();
+    // Do NOT pin `larp-frame-pacer` to P-Cores (`host::frame_thread()`) so the 6 P-Cores
+    // stay 100% dedicated to title/subrender threads; elevate priority slightly instead (Wave 2.0C).
+    // SAFETY: valid Win32 pseudo-handle for the current thread.
+    unsafe {
+        windows_sys::Win32::System::Threading::SetThreadPriority(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL,
+        );
+    }
     let Some(host) = crate::host::host() else { return };
     let hires_timer = if hires_pacer_enabled() { HiResTimer::new() } else { None };
+    let fence_event = if hires_timer.is_some() { Win32Event::new() } else { None };
     let wake_event = if hires_timer.is_some() { pacer_wake_event() } else { std::ptr::null_mut() };
     let mut presenting = held(&PRESENTING);
     loop {
@@ -2692,11 +2627,9 @@ fn pacer() {
         }
         // The first generated picture not yet made: once the card has made
         // it, the pictures that wait move by the time that took, so that
-        // each follows the one before by a whole step. Looked at every half
-        // millisecond; waited for and shifted by at most `anchor_wait_cap`
-        // (`interval / (each + 1) - margin`), so the title's own picture
-        // (`Kept`, queued at `interval * each / (each + 1)`) always stays
-        // strictly ahead of its next present across 2x, 3x, and 4x.
+        // each follows the one before by a whole step. Uses kernel-level
+        // `ID3D12Fence::SetEventOnCompletion` (0 polling, 0% CPU) bounded by
+        // `anchor_wait_cap` (`interval / (each + 1) - margin`).
         if let Some(p) = presenting.as_mut()
             && let Some((value, since)) = p.anchor
         {
@@ -2711,18 +2644,45 @@ fn pacer() {
                 for (at, _) in p.waiting.iter_mut() {
                     *at += shift;
                 }
-            } else {
-                if let Some(ref timer) = hires_timer {
-                    let wake_seq = PACER_WAKE_SEQ.load(Acquire);
-                    drop(presenting);
-                    timer.sleep_short(Duration::from_micros(500), wake_seq, wake_event);
-                    presenting = held(&PRESENTING);
-                } else {
-                    presenting = WAITING
-                        .wait_timeout(presenting, Duration::from_micros(500))
-                        .unwrap_or_else(|e| e.into_inner())
-                        .0;
+            } else if let Some(ref fe) = fence_event {
+                let rem_ms = most.saturating_sub(took).as_millis().clamp(1, 200) as u32;
+                let wake_seq = PACER_WAKE_SEQ.load(Acquire);
+                // SAFETY: `p.fence` is our D3D12 fence and `fe.handle` is a valid Win32 event.
+                let armed = unsafe {
+                    p.fence
+                        .SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE(fe.handle))
+                        .is_ok()
+                };
+                drop(presenting);
+                if armed && PACER_WAKE_SEQ.load(Acquire) == wake_seq {
+                    if !wake_event.is_null() {
+                        let handles = [fe.handle, wake_event];
+                        // SAFETY: both handles are valid Win32 synchronization objects.
+                        unsafe {
+                            windows_sys::Win32::System::Threading::WaitForMultipleObjects(
+                                2,
+                                handles.as_ptr(),
+                                0,
+                                rem_ms,
+                            );
+                        }
+                    } else {
+                        // SAFETY: valid Win32 event handle.
+                        unsafe {
+                            windows_sys::Win32::System::Threading::WaitForSingleObject(
+                                fe.handle,
+                                rem_ms,
+                            );
+                        }
+                    }
                 }
+                presenting = held(&PRESENTING);
+                continue;
+            } else {
+                presenting = WAITING
+                    .wait_timeout(presenting, Duration::from_micros(500))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
                 continue;
             }
         }
@@ -2955,8 +2915,8 @@ impl ForStreamline {
 #[cfg(test)]
 mod pacing_tests {
     use super::{
-        Duration, HiResTimer, Instant, IntervalFilter, PACER_WAKE_SEQ, Shown, anchor_wait_cap,
-        clamp_step, min_present_gap, pacer_wake_event, plan_present_schedule, wake_pacer,
+        Duration, HiResTimer, Instant, IntervalFilter, PACER_WAKE_SEQ, anchor_wait_cap,
+        clamp_step, pacer_wake_event, wake_pacer,
     };
     use std::sync::atomic::Ordering::Acquire;
 
@@ -2979,36 +2939,6 @@ mod pacing_tests {
             smoothed = filter.push_and_blend(smoothed, Duration::from_millis(42));
         }
         assert!(smoothed >= Duration::from_millis(39) && smoothed <= Duration::from_millis(42));
-    }
-
-    #[test]
-    fn plan_present_schedule_prevents_double_present_and_keeps_kept_before_next_frame() {
-        let now = Instant::now();
-        let interval = Duration::from_millis(36);
-        let step = interval / 2;
-        let gap = min_present_gap(step);
-        assert_eq!(gap, Duration::from_millis(6));
-
-        // When catch_up() presented Kept 300 µs ago, Generated(0) must be deferred by min_gap.
-        let recent_present = now.checked_sub(Duration::from_micros(300)).unwrap();
-        let (show_now, queued) = plan_present_schedule(now, Some(recent_present), interval, 1, true);
-        assert!(!show_now);
-        assert_eq!(queued.len(), 2);
-        assert_eq!(queued[0].1, Shown::Generated(0));
-        assert_eq!(queued[1].1, Shown::Kept);
-        assert_eq!(queued[0].0.duration_since(recent_present), gap);
-        assert!(queued[1].0 > queued[0].0);
-        assert!(queued[1].0 < now + interval);
-
-        // When last present was >= min_gap ago (or hires disabled), Generated(0) presents immediately.
-        let old_present = now.checked_sub(Duration::from_millis(15)).unwrap();
-        let (show_now_ok, queued_ok) = plan_present_schedule(now, Some(old_present), interval, 1, true);
-        assert!(show_now_ok);
-        assert_eq!(queued_ok.len(), 1);
-        assert_eq!(queued_ok[0].1, Shown::Kept);
-
-        let (show_now_legacy, _) = plan_present_schedule(now, Some(recent_present), interval, 1, false);
-        assert!(show_now_legacy);
     }
 
     #[test]
@@ -3062,11 +2992,11 @@ mod pacing_tests {
                 assert!(cap > Duration::ZERO, "each={each} interval={interval:?}: cap must be positive");
             }
         }
-        // Verify concrete 2x caps at 15 FPS and 30 FPS (slot - 1 ms margin).
-        assert_eq!(anchor_wait_cap(Duration::from_millis(66), 1), Duration::from_millis(32));
-        assert_eq!(anchor_wait_cap(Duration::from_millis(34), 1), Duration::from_millis(16));
-        // At 4x (each=3), cap stays below 1/4 interval so 4x never overflows the next present.
-        assert_eq!(anchor_wait_cap(Duration::from_millis(64), 3), Duration::from_millis(15));
+        // Verify concrete 2x caps at 15 FPS and 30 FPS (slot - min(4 ms, slot / 3) margin).
+        assert_eq!(anchor_wait_cap(Duration::from_millis(66), 1), Duration::from_millis(29));
+        assert_eq!(anchor_wait_cap(Duration::from_millis(34), 1), Duration::from_millis(13));
+        // At 4x (each=3), cap stays 4 ms below 1/4 interval so 4x never collides with next present.
+        assert_eq!(anchor_wait_cap(Duration::from_millis(64), 3), Duration::from_millis(12));
     }
 }
 

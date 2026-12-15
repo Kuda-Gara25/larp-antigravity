@@ -103,6 +103,8 @@ pub(crate) struct Host {
     /// Per host queue, the value of `copy_fence` it was told to wait for
     /// last, or found reached ([`Host::behind_copies`]).
     copy_waited: Mutex<[u64; 2]>,
+    /// Lock-free shadow of `copy_waited` for zero-contention fast-skip in `behind_copies`.
+    copy_waited_atomic: [std::sync::atomic::AtomicU64; 2],
     /// Signalled on the graphics queue behind each send that maps chunks
     /// of the pieces' buffers ([`Host::geometry_tiles_sent`]): the last
     /// value signalled, and the value the copy queue was told to wait for
@@ -1670,6 +1672,7 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
         std::thread::Builder::new()
             .name("larp-reaper".into())
             .spawn(move || {
+                background_thread();
                 #[cfg(windows)]
                 unsafe {
                     use windows::Win32::System::Threading::{
@@ -2436,6 +2439,24 @@ static ON_FRAME_THREAD: OnceLock<fn()> = OnceLock::new();
 /// Sets what each of the layer's frame threads calls first.
 pub fn on_frame_thread(start: fn()) {
     let _ = ON_FRAME_THREAD.set(start);
+}
+
+/// What each of the layer's low-priority background threads calls first
+/// (`larp-hle`'s placement: soft-steers it onto hybrid E-Cores so P-Cores stay
+/// free for title threads, subrender workers, and frame relay).
+static ON_BACKGROUND_THREAD: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what each of the layer's background threads calls first.
+pub fn on_background_thread(start: fn()) {
+    let _ = ON_BACKGROUND_THREAD.set(start);
+}
+
+/// Called first by background worker threads (`larp-telemetry`,
+/// `larp-pipelines-tier1`, `larp-pipeline-blobs`, `larp-reaper`).
+pub(crate) fn background_thread() {
+    if let Some(start) = ON_BACKGROUND_THREAD.get() {
+        start();
+    }
 }
 
 /// Called first by each of the layer's frame threads: the relay, its
@@ -3257,6 +3278,7 @@ fn create() -> windows::core::Result<Host> {
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
             copy_waited: Mutex::new([0; 2]),
+            copy_waited_atomic: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
@@ -8549,11 +8571,15 @@ impl Host {
     fn behind_copies(&self, queue: usize) {
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
+        if value <= self.copy_waited_atomic[queue].load(Ordering::Acquire) {
+            return;
+        }
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
         if value <= waited[queue] {
             return;
         }
         waited[queue] = value;
+        self.copy_waited_atomic[queue].store(value, Ordering::Release);
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
         // SAFETY: a plain query.
         if unsafe { self.copy_fence.GetCompletedValue() } >= value {

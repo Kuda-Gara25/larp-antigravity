@@ -853,6 +853,10 @@ impl Hasher for KeyHasher {
 pub(crate) struct Kept {
     staged: Staged,
     view: View,
+    /// Snapshot of whether `view` referred to a buffer when staged (while any
+    /// title `Resource` was guaranteed alive), so `Drop` on `reaper_tx` never
+    /// dereferences a freed/decommitted `Resource` pointer (v0.8 Wave 2.0A).
+    view_is_buffer: bool,
     /// The record's words (generation above, `i` below).
     key: u64,
     /// The addresses whose changes the view is made again for ([`range`]).
@@ -892,7 +896,7 @@ impl Drop for Kept {
         if self.staged.resource.is_some()
             && let Some(heap) = heap()
         {
-            super::host::null_for(&self.view, cpu(heap, self.staged.slot));
+            super::host::null_for_retired(&self.view, self.view_is_buffer, cpu(heap, self.staged.slot));
             super::host::write_shift(heap.shifts.as_deref(), heap.base + self.staged.slot, 0);
         }
     }
@@ -1924,6 +1928,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     Ok(Arc::new(Kept {
         staged,
         view,
+        view_is_buffer: buffer,
         key,
         range,
         stamp,

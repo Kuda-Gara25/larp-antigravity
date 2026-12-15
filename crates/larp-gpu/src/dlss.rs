@@ -378,13 +378,12 @@ const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_E`: fast CNN preset (`LARP_DLSS_PRESET=E`).
 #[allow(dead_code)]
 const PRESET_E: u32 = 5;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: Transformer Gen-1 preset (auto-default on <= 8 GB VRAM GPUs).
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: Transformer Gen-1 preset (`LARP_DLSS_PRESET=K`).
+#[allow(dead_code)]
 const PRESET_K: u32 = 11;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: Transformer Gen-2 preset (auto-default on > 9000 MiB GPUs).
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: DLSS 4.5 Transformer Gen-2 preset (default for
+/// crisp sub-720p Balanced/Performance reconstruction across all VRAM tiers; Wave 2.0B).
 const PRESET_M: u32 = 13;
-/// Physical VRAM threshold (`9_000 MiB`) at or below which DLSS auto-defaults to Preset K instead of M
-/// so 8 GB Ada cards (RTX 4060 Laptop) save ~1.0–1.3 ms/frame without dropping Transformer quality.
-const SMALL_VRAM_PRESET_GATE_BYTES: u64 = 9_000 << 20;
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -934,28 +933,19 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-fn default_preset_for_vram(physical_vram_bytes: u64) -> u32 {
-    if physical_vram_bytes > 0 && physical_vram_bytes <= SMALL_VRAM_PRESET_GATE_BYTES {
-        PRESET_K
-    } else {
-        PRESET_M
-    }
-}
-
 /// Resolves the DLSS preset from `LARP_DLSS_PRESET` (`default`/`0`, numeric, or `A..=O`),
-/// falling back to `PRESET_K` on <= 9000 MiB VRAM GPUs and `PRESET_M` on larger GPUs.
-fn resolve_preset(env_raw: Option<&str>, physical_vram_bytes: u64) -> u32 {
-    let default_preset = default_preset_for_vram(physical_vram_bytes);
+/// defaulting to `PRESET_M` (DLSS 4.5 Transformer Gen-2) across all VRAM tiers (Wave 2.0B).
+fn resolve_preset(env_raw: Option<&str>, _physical_vram_bytes: u64) -> u32 {
     match env_raw.map(str::trim).filter(|v| !v.is_empty()) {
         Some(v) if v.eq_ignore_ascii_case("default") => 0,
         Some(v) => match v.parse::<u32>() {
             Ok(n) => n,
             Err(_) => match v.to_ascii_uppercase().as_bytes() {
                 [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                _ => default_preset,
+                _ => PRESET_M,
             },
         },
-        None => default_preset,
+        None => PRESET_M,
     }
 }
 
@@ -2113,15 +2103,15 @@ mod tests {
     };
 
     #[test]
-    fn resolve_preset_selects_k_for_8gb_m_for_large_and_honors_env_override() {
+    fn resolve_preset_defaults_to_m_and_honors_env_override() {
         let vram_8gb = 7_956u64 << 20;
         let vram_16gb = 16_384u64 << 20;
-        // Auto-default: <= 9000 MiB gets Preset K (11); > 9000 MiB or unknown (0) stays Preset M (13).
-        assert_eq!(resolve_preset(None, vram_8gb), PRESET_K);
-        assert_eq!(resolve_preset(None, 9_000u64 << 20), PRESET_K);
+        // Wave 2.0B: DLSS 4.5 Preset M is default across all VRAM tiers for crisp Balanced/Perf quality.
+        assert_eq!(resolve_preset(None, vram_8gb), PRESET_M);
         assert_eq!(resolve_preset(None, vram_16gb), PRESET_M);
         assert_eq!(resolve_preset(None, 0), PRESET_M);
         // Explicit env overrides work regardless of VRAM.
+        assert_eq!(resolve_preset(Some("K"), vram_8gb), PRESET_K);
         assert_eq!(resolve_preset(Some("E"), vram_8gb), PRESET_E);
         assert_eq!(resolve_preset(Some("m"), vram_8gb), PRESET_M);
         assert_eq!(resolve_preset(Some("13"), vram_8gb), PRESET_M);
