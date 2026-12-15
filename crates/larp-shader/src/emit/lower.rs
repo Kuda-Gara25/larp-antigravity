@@ -2386,23 +2386,26 @@ fn user_zero_wanted(stage: HwStage) -> bool {
     user_zero_for(host_nvidia(), stage)
 }
 
-/// Kill-switch `LARP_USER_ZERO_ALL_GFX=1`: restores `USER_ZERO` on non-pixel
-/// graphics stages (`Vs`/`Ms`) in case a future driver regresses beyond `Ps`.
+/// Override `LARP_USER_ZERO_ALL_GFX=0`: opt-in experiment to strip `USER_ZERO`
+/// from non-pixel graphics stages (`Vs`/`Ms`). Defaults to `true` (PR #2811:
+/// ALL NVIDIA graphics stages `Ps`/`Ms`/`Vs` protected against driver 566-621
+/// stale root-constant corruption on ped body / mesh pipelines).
 fn user_zero_all_gfx_override() -> bool {
     static OVERRIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OVERRIDE.get_or_init(|| {
-        std::env::var("LARP_USER_ZERO_ALL_GFX")
+        !std::env::var("LARP_USER_ZERO_ALL_GFX")
             .ok()
             .as_deref()
             .map(str::trim)
-            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     })
 }
 
 fn user_zero_for_with_override(nvidia: bool, stage: HwStage, all_gfx: bool) -> bool {
-    // Invariant #2 (PR #2811): NVIDIA Pixel Shaders MUST keep USER_ZERO (0x10a)
-    // to prevent mesh-to-pixel stale-CBV interior black flicker; Vertex/Mesh
-    // stages recover constant-offset folding unless explicitly overridden.
+    // Invariant #2 (PR #2811 / #433): NVIDIA drivers 566-621 return stale root
+    // constants in graphics stages of mesh-shader pipelines (black flicker and
+    // moving black blotches on skinned ped bodies). Keep USER_ZERO (0x10a) on
+    // Ps, Ms, and Vs by default; Cs never needs it.
     nvidia && (stage == HwStage::Ps || (all_gfx && stage != HwStage::Cs))
 }
 
@@ -5310,11 +5313,6 @@ impl<'a> Lower<'a> {
     fn unary_f16(&mut self, op: u32, h: V) -> V {
         let halft = self.s.m.half();
         self.s.op(self.cur, "unary.f16", Attr::ReadNone, halft, op, &[h])
-    }
-
-    fn binary_f16(&mut self, op: u32, a: V, b: V) -> V {
-        let halft = self.s.m.half();
-        self.s.op(self.cur, "binary.f16", Attr::ReadNone, halft, op, &[a, b])
     }
 
     fn fmad_f16(&mut self, a: V, b: V, c: V) -> V {
@@ -12096,15 +12094,13 @@ impl<'a> Lower<'a> {
             return float_result(self, f);
         }
         if float2.contains(&name) {
-            if native_f16 {
+            if native_f16 && !matches!(name, "v_max_f16" | "v_min_f16") {
                 let (a, b) = (self.half_src_native(inst, 0)?, self.half_src_native(inst, 1)?);
                 let r = match name {
                     "v_add_f16" => self.s.m.bin(c, Bin::Add, a, b),
                     "v_sub_f16" => self.s.m.bin(c, Bin::Sub, a, b),
                     "v_subrev_f16" => self.s.m.bin(c, Bin::Sub, b, a),
-                    "v_mul_f16" => self.s.m.bin(c, Bin::Mul, a, b),
-                    "v_max_f16" => self.binary_f16(35, a, b),
-                    _ => self.binary_f16(36, a, b),
+                    _ => self.s.m.bin(c, Bin::Mul, a, b),
                 };
                 return self.write_half_native(inst, r, guard);
             }
@@ -12120,7 +12116,7 @@ impl<'a> Lower<'a> {
             return float_result(self, r);
         }
         if float3.contains(&name) {
-            if native_f16 {
+            if native_f16 && matches!(name, "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16") {
                 let (a, b) = (self.half_src_native(inst, 0)?, self.half_src_native(inst, 1)?);
                 let acc = if matches!(name, "v_fmac_f16" | "v_mac_f16") {
                     let Some(Operand::Vector { reg, .. }) = v.dst else {
@@ -12145,25 +12141,7 @@ impl<'a> Lower<'a> {
                 } else {
                     self.half_src_native(inst, 2)?
                 };
-                let r = match name {
-                    "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16" => {
-                        self.fmad_f16(a, b, acc)
-                    }
-                    "v_max3_f16" => {
-                        let t = self.binary_f16(35, a, b);
-                        self.binary_f16(35, t, acc)
-                    }
-                    "v_min3_f16" => {
-                        let t = self.binary_f16(36, a, b);
-                        self.binary_f16(36, t, acc)
-                    }
-                    _ => {
-                        let lo = self.binary_f16(36, a, b);
-                        let hi = self.binary_f16(35, a, b);
-                        let t = self.binary_f16(36, hi, acc);
-                        self.binary_f16(35, lo, t)
-                    }
-                };
+                let r = self.fmad_f16(a, b, acc);
                 return self.write_half_native(inst, r, guard);
             }
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
@@ -12203,42 +12181,15 @@ impl<'a> Lower<'a> {
             return float_result(self, r);
         }
         if float1.contains(&name) {
-            if native_f16 && !matches!(name, "v_cvt_f16_u16" | "v_cvt_f16_i16") {
+            if native_f16 && matches!(name, "v_trunc_f16" | "v_floor_f16" | "v_ceil_f16" | "v_rndne_f16") {
                 let a = self.half_src_native(inst, 0)?;
-                let r = match name {
-                    "v_rcp_f16" => {
-                        let one = self.s.m.f16(0x3C00);
-                        self.s.m.bin(c, Bin::SDiv, one, a)
-                    }
-                    "v_fract_f16" => {
-                        let r = self.unary_f16(22, a);
-                        let below_one = self.s.m.f16(0x3BFF);
-                        self.binary_f16(36, r, below_one)
-                    }
-                    "v_sin_f16" | "v_cos_f16" => {
-                        let whole = self.unary_f16(26, a);
-                        let part = self.s.m.bin(c, Bin::Sub, a, whole);
-                        let zero = self.s.m.f16(0);
-                        let is_zero = self.s.m.cmp(c, pred::OEQ, a, zero);
-                        let part = self.s.m.select(c, is_zero, a, part);
-                        let tau = self.s.m.f16(0x4648); // nearest f16 to 2*pi (6.28125)
-                        let rad = self.s.m.bin(c, Bin::Mul, part, tau);
-                        self.unary_f16(if name == "v_sin_f16" { 13 } else { 12 }, rad)
-                    }
-                    _ => {
-                        let op = match name {
-                            "v_sqrt_f16" => 24,
-                            "v_rsq_f16" => 25,
-                            "v_log_f16" => 23,
-                            "v_exp_f16" => 21,
-                            "v_trunc_f16" => 29,
-                            "v_floor_f16" => 27,
-                            "v_ceil_f16" => 28,
-                            _ => 26, // v_rndne_f16
-                        };
-                        self.unary_f16(op, a)
-                    }
+                let op = match name {
+                    "v_trunc_f16" => 29,
+                    "v_floor_f16" => 27,
+                    "v_ceil_f16" => 28,
+                    _ => 26, // v_rndne_f16
                 };
+                let r = self.unary_f16(op, a);
                 return self.write_half_native(inst, r, guard);
             }
             let r = match name {
@@ -12483,7 +12434,7 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let f32t = self.s.t.f32;
-        if float && self.can_use_native_f16() {
+        if float && self.can_use_native_f16() && matches!(op, "add_f16" | "mul_f16" | "fma_f16") {
             let mut half_vals = Vec::with_capacity(2);
             let mut bits_vals = Vec::with_capacity(2);
             for high in [false, true] {
@@ -12522,8 +12473,6 @@ impl<'a> Lower<'a> {
                 let mut r = match op {
                     "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
                     "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
-                    "min_f16" => self.binary_f16(36, xs[0], xs[1]),
-                    "max_f16" => self.binary_f16(35, xs[0], xs[1]),
                     _ => self.fmad_f16(xs[0], xs[1], xs[2]),
                 };
                 if v.clamp {
@@ -16520,11 +16469,11 @@ mod int_image_load_tests {
 
     #[test]
     fn user_zero_is_for_nvidia_graphics_stages_only() {
-        // Default (v0.8 Wave 3.1, Invariant #2): USER_ZERO narrowed to NVIDIA Pixel Shaders only.
+        // Default (PR #2811 / #433): USER_ZERO protects ALL NVIDIA graphics stages (Ps, Ms, Vs).
         for (nvidia, stage, wanted) in [
             (true, HwStage::Ps, true),
-            (true, HwStage::Ms, false),
-            (true, HwStage::Vs, false),
+            (true, HwStage::Ms, true),
+            (true, HwStage::Vs, true),
             (true, HwStage::Cs, false),
             (false, HwStage::Ps, false),
             (false, HwStage::Ms, false),
@@ -16532,23 +16481,23 @@ mod int_image_load_tests {
             (false, HwStage::Cs, false),
         ] {
             assert_eq!(
-                super::user_zero_for_with_override(nvidia, stage, false),
+                super::user_zero_for_with_override(nvidia, stage, true),
                 wanted,
-                "default nvidia {nvidia}, {stage:?}"
+                "default all_gfx nvidia {nvidia}, {stage:?}"
             );
         }
-        // Kill-switch LARP_USER_ZERO_ALL_GFX=1 restores Ps/Ms/Vs on NVIDIA while keeping Cs false.
+        // Explicit opt-out LARP_USER_ZERO_ALL_GFX=0 narrows to Ps only while keeping Cs false.
         for (nvidia, stage, wanted) in [
             (true, HwStage::Ps, true),
-            (true, HwStage::Ms, true),
-            (true, HwStage::Vs, true),
+            (true, HwStage::Ms, false),
+            (true, HwStage::Vs, false),
             (true, HwStage::Cs, false),
             (false, HwStage::Ps, false),
         ] {
             assert_eq!(
-                super::user_zero_for_with_override(nvidia, stage, true),
+                super::user_zero_for_with_override(nvidia, stage, false),
                 wanted,
-                "all_gfx override nvidia {nvidia}, {stage:?}"
+                "ps_only opt-out nvidia {nvidia}, {stage:?}"
             );
         }
     }
@@ -16923,9 +16872,10 @@ mod int_image_load_tests {
             names.iter().any(|n| n == "dx.op.tertiary.f16"),
             "expected dx.op.tertiary.f16 (FMad half) in {names:?}"
         );
+        // v_max_f16 intentionally routes through f32 max_min to preserve RDNA2 -0 < +0 ordering.
         assert!(
-            names.iter().any(|n| n == "dx.op.binary.f16"),
-            "expected dx.op.binary.f16 (FMax half) in {names:?}"
+            names.iter().any(|n| n == "dx.op.binary.f32"),
+            "expected dx.op.binary.f32 (exact -0/+0 FMax) in {names:?}"
         );
         #[cfg(windows)]
         if let Ok(mut v) = crate::emit::validator::Validator::load(

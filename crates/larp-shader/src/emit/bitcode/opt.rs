@@ -1056,14 +1056,6 @@ impl Module {
                 FAST_MATH_SIMPLIFIED.fetch_add(1, Ordering::Relaxed);
                 Some(b)
             }
-            (Bin::Mul, _, Some(y)) if is_zero(y) => {
-                FAST_MATH_SIMPLIFIED.fetch_add(1, Ordering::Relaxed);
-                Some(self.f16(0))
-            }
-            (Bin::Mul, Some(x), _) if is_zero(x) => {
-                FAST_MATH_SIMPLIFIED.fetch_add(1, Ordering::Relaxed);
-                Some(self.f16(0))
-            }
             (Bin::SDiv, _, Some(y)) if is_one(y) => {
                 FAST_MATH_SIMPLIFIED.fetch_add(1, Ordering::Relaxed);
                 Some(a)
@@ -1136,14 +1128,20 @@ impl Module {
                 }
             }
             Op::Cmp(p, a, b) if p <= pred::TRUE => {
-                // Two float constants compare one way (`v_mul_legacy` asks
-                // whether its constant factor is zero).
+                // Two f32 constants compare one way (`v_mul_legacy` asks
+                // whether its constant factor is zero). Never interpret 16-bit
+                // `TypeDef::Half` payloads through `f32::from_bits`.
                 let (V::Const(x), V::Const(y)) = (a, b) else {
                     return None;
                 };
-                let (Const::Float(x), Const::Float(y)) =
-                    (&self.consts[x as usize].1, &self.consts[y as usize].1)
-                else {
+                let (tx, vx) = &self.consts[x as usize];
+                let (ty_c, vy) = &self.consts[y as usize];
+                if !matches!(self.types[tx.0 as usize], TypeDef::Float)
+                    || !matches!(self.types[ty_c.0 as usize], TypeDef::Float)
+                {
+                    return None;
+                }
+                let (Const::Float(x), Const::Float(y)) = (vx, vy) else {
                     return None;
                 };
                 let (x, y) = (f32::from_bits(*x), f32::from_bits(*y));
@@ -3192,5 +3190,34 @@ mod tests {
             !m.funcs.iter().any(|f| f.name == "dx.op.tertiary.f32"),
             "FMA_FUSE must NOT fire when FAST_MATH is off"
         );
+    }
+
+    #[test]
+    fn cmp_fold_never_misinterprets_half_constants_as_f32_bits() {
+        let mut m = Module::default();
+        let i1t = m.int(1);
+        let voidt = m.void();
+        let entry = m.new_block();
+        let neg_zero_h = m.f16(0x8000); // -0.0h (as f32 bits: +4.59e-41 != 0.0!)
+        let pos_zero_h = m.f16(0x0000); // +0.0h
+        let eq = m.cmp(entry, pred::OEQ, neg_zero_h, pos_zero_h);
+        let fn_out = m.func_ty(voidt, vec![i1t]);
+        m.ptr(fn_out);
+        let put = m.function("sink", fn_out, Some(Attr::NoUnwind), false);
+        m.call(entry, put, vec![eq]);
+        m.terminate(entry, Term::Ret);
+
+        m.optimise(ALL | FAST_MATH);
+
+        // Must NOT fold `OEQ(-0.0h, +0.0h)` to `false` via `f32::from_bits(0x8000)`.
+        let call_arg = m.blocks[entry]
+            .body
+            .iter()
+            .find_map(|&id| match &m.insts[id as usize].op {
+                Op::Call(_, args) => Some(args[0]),
+                _ => None,
+            })
+            .expect("sink call");
+        assert_ne!(m.int_k(call_arg), Some((1, 0)), "OEQ(-0.0h, +0.0h) must never fold to false");
     }
 }

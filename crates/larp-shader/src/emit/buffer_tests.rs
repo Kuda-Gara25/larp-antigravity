@@ -1869,4 +1869,211 @@ mod gpu {
             "dead native f16 op removed by drop_dead must clear SFI0 0x40000"
         );
     }
+
+    #[test]
+    fn hardware_ubfe_bitfield_fuse_matches_exact_shift_and_mask() {
+        let Ok(host) = Host::new() else {
+            return;
+        };
+        let vop2 = |op: u8, vdst: u8, vsrc1: u8, src0: u16| -> u32 {
+            ((op as u32) << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | (src0 as u32 & 0x1FF)
+        };
+        let mubuf_offen = |op: u8, vdata: u8, vaddr: u8, srsrc: u8| -> [u32; 2] {
+            let [w0, w1] = mubuf(op, vdata, vaddr, srsrc, false, 0);
+            [w0 | (1 << 12), w1]
+        };
+        // Load u32 v3, compute (v3 >> 8) & 0xFF using v_lshrrev_b32 + v_and_b32 (triggers BITFIELD_FUSE -> Ubfe(52))
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.push(vop1(0x001, 2, sgpr(6)));
+        words.push(vop2(0x1A, 1, 0, 128 + 2));
+        words.push(vop2(0x1A, 2, 2, 128 + 8));
+        words.push(vop2(0x1C, 1, 1, vgpr(2)));
+        words.extend_from_slice(&mubuf_offen(0x0C, 3, 1, 8));
+        // v_lshrrev_b32 v0, 8, v3 (VOP2 op 0x16: src0=inline 8 (128+8), vsrc1=v3)
+        words.push(vop2(0x16, 0, 3, 128 + 8));
+        // v_and_b32 v0, 0xFF (literal 255), v0 (VOP2 op 0x1B: src0=255 literal, vsrc1=v0)
+        words.push(vop2(0x1B, 0, 0, 255));
+        words.push(0x0000_00FF);
+        words.extend_from_slice(&mubuf_offen(0x1C, 0, 1, 8));
+        words.push(S_ENDPGM);
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2: (6 << 1) | (1 << 7), threads: [64, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        let shader = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
+        let cases: Vec<u32> = vec![0x1234_5678, 0xAABB_CCDD, 0x8000_FF00, 0x0000_0100, 0xFFFF_FFFF, 0];
+        let got = run_uav_array(&host, &shader, &cases).expect("run_uav_array");
+        for (&inp, &out) in cases.iter().zip(&got) {
+            let want = (inp >> 8) & 0xFF;
+            assert_eq!(out, want, "Ubfe mismatch on RTX 4060 for inp={inp:#010x}: got={out:#010x}, want={want:#010x}");
+        }
+    }
+
+    #[test]
+    fn hardware_native_f16_alu_matches_f32_reference_on_rtx4060() {
+        let Ok(host) = Host::new() else {
+            return;
+        };
+        let vop2 = |op: u8, vdst: u8, vsrc1: u8, src0: u16| -> u32 {
+            ((op as u32) << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | (src0 as u32 & 0x1FF)
+        };
+        let vop3 = |op: u32, vdst: u8, abs: u32, clamp: bool, opsel: u32, neg: u32, omod: u32, s0: u32, s1: u32, s2: u32| -> [u32; 2] {
+            let w0 = (0xD5u32 << 24)
+                | ((op & 0x3FF) << 16)
+                | ((clamp as u32) << 15)
+                | ((opsel & 0xF) << 11)
+                | ((abs & 0x7) << 8)
+                | (vdst as u32);
+            let w1 = ((neg & 0x7) << 29)
+                | ((omod & 0x3) << 27)
+                | ((s2 & 0x1FF) << 18)
+                | ((s1 & 0x1FF) << 9)
+                | (s0 & 0x1FF);
+            [w0, w1]
+        };
+        let vop3p = |op: u32, vdst: u8, opsel: u32, opsel_hi: u32, neg_hi: u32, neg_lo: u32, clamp: bool, s0: u32, s1: u32, s2: u32| -> [u32; 2] {
+            let w0 = (0xCCu32 << 24)
+                | ((op & 0x7F) << 16)
+                | ((clamp as u32) << 15)
+                | ((opsel & 0x7) << 11)
+                | ((neg_hi & 0x7) << 8)
+                | (vdst as u32);
+            let w1 = ((neg_lo & 0x7) << 29)
+                | (((opsel_hi & 0x3) << 27) | (((opsel_hi >> 2) & 1) << 14))
+                | ((s2 & 0x1FF) << 18)
+                | ((s1 & 0x1FF) << 9)
+                | (s0 & 0x1FF);
+            [w0, w1]
+        };
+        let mubuf_offen = |op: u8, vdata: u8, vaddr: u8, srsrc: u8| -> [u32; 2] {
+            let [w0, w1] = mubuf(op, vdata, vaddr, srsrc, false, 0);
+            [w0 | (1 << 12), w1]
+        };
+
+        let run_body = |body: &[u32], native_f16: bool, cases: &[u32]| -> Vec<u32> {
+            let mut words = vec![s_mov_b32(5, 0x80)];
+            words.extend_from_slice(&s_load_dwordx4(8, 4));
+            words.push(vop1(0x001, 2, sgpr(6)));
+            words.push(vop2(0x1A, 1, 0, 128 + 2));
+            words.push(vop2(0x1A, 2, 2, 128 + 8));
+            words.push(vop2(0x1C, 1, 1, vgpr(2)));
+            words.extend_from_slice(&mubuf_offen(0x0C, 3, 1, 8)); // v3 = input[lane] (packed 2x f16)
+            words.extend_from_slice(body);
+            words.extend_from_slice(&mubuf_offen(0x1C, 0, 1, 8)); // output[lane] = v0
+            words.push(S_ENDPGM);
+
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![
+                    RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                    RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+                ],
+                used: vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                }],
+                io: StageIo::Cs(ComputeIo { rsrc2: (6 << 1) | (1 << 7), threads: [64, 1, 1] }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            struct Reset(Option<bool>);
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    lower::TEST_HOST_NATIVE_F16.set(self.0);
+                }
+            }
+            let _r = Reset(lower::TEST_HOST_NATIVE_F16.replace(Some(native_f16)));
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+            let io = io::raise(&p, &native).expect("io::raise");
+            let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+            let shader = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
+            run_uav_array(&host, &shader, cases).expect("run_uav_array")
+        };
+
+        // Packed 2x f16 test cases: (lo, hi) pairs including normal, negative, zero, -0, subnormal, large, edges
+        let cases: Vec<u32> = vec![
+            0x3C00_3800, // lo=0.5, hi=1.0
+            0xBC00_3C00, // lo=1.0, hi=-1.0
+            0x4000_C000, // lo=-2.0, hi=2.0
+            0x8000_0000, // lo=+0.0, hi=-0.0
+            0x0001_03FF, // lo=max subnormal, hi=min subnormal
+            0x7BFF_3400, // lo=0.25, hi=65504.0
+            0x3E00_BE00, // lo=-1.5, hi=1.5
+            0x0400_8400, // lo=-min normal, hi=+min normal
+        ];
+
+        // Test 1: v_add_f16 (neg/abs/omod/clamp), v_mul_f16, v_fma_f16, v_pk_fma_f16, v_cvt_f32_f16
+        let mut body1 = Vec::new();
+        // v4 = v_add_f16(abs(lo(v3)), -hi(v3)) with opsel=0b0010 (src1 hi), abs=0b001, neg=0b010
+        body1.extend_from_slice(&vop3(0x132, 4, 0b001, false, 0b0010, 0b010, 0, 256 + 3, 256 + 3, 0));
+        // v5 = v_mul_f16(v4, 0.5h inline const 240) with omod=1 (*2)
+        body1.extend_from_slice(&vop3(0x135, 5, 0, false, 0, 0, 1, 256 + 4, 240, 0));
+        // v6 = v_fma_f16(v5, v3.hi, v4) clamped
+        body1.extend_from_slice(&vop3(0x34b, 6, 0, true, 0b0010, 0, 0, 256 + 5, 256 + 3, 256 + 4));
+        // v0 = v_pk_fma_f16(v3, -v3, v6) with neg_lo=0b010, neg_hi=0b010, opsel_hi=0b011
+        body1.extend_from_slice(&vop3p(0x0E, 0, 0, 0b011, 0b010, 0b010, false, 256 + 3, 256 + 3, 256 + 6));
+        let ref1 = run_body(&body1, false, &cases);
+        let nat1 = run_body(&body1, true, &cases);
+        for (i, (&r, &n)) in ref1.iter().zip(&nat1).enumerate() {
+            assert_eq!(n, r, "Test1 ALU+VOP3P case {i} ({:#010x}): native={n:#010x} vs f32ref={r:#010x}", cases[i]);
+        }
+
+        // Test 2: v_fract_f16 (0x5f), v_sin_f16 (0x60), v_cos_f16 (0x61)
+        let mut body2 = Vec::new();
+        body2.push(vop1(0x5f, 4, vgpr(3))); // v_fract_f16 v4, v3
+        body2.push(vop1(0x60, 5, vgpr(4))); // v_sin_f16 v5, v4
+        body2.push(vop1(0x61, 6, vgpr(4))); // v_cos_f16 v6, v4
+        body2.extend_from_slice(&vop3(0x132, 0, 0, false, 0, 0, 0, 256 + 5, 256 + 6, 0)); // v0 = v5 + v6
+        let ref2 = run_body(&body2, false, &cases);
+        let nat2 = run_body(&body2, true, &cases);
+        for (i, (&r, &n)) in ref2.iter().zip(&nat2).enumerate() {
+            assert_eq!(n, r, "Test2 fract+sin+cos case {i} ({:#010x}): native={n:#010x} vs f32ref={r:#010x}", cases[i]);
+        }
+
+        // Test 3: v_rcp_f16 (0x54) + v_rsq_f16 (0x56) + v_sqrt_f16 (0x55) + v_max_f16/v_min_f16
+        let mut body3 = Vec::new();
+        body3.push(vop1(0x54, 4, vgpr(3))); // v_rcp_f16
+        body3.push(vop1(0x55, 5, vgpr(3))); // v_sqrt_f16
+        body3.push(vop1(0x56, 6, vgpr(3))); // v_rsq_f16
+        body3.extend_from_slice(&vop3(0x139, 7, 0, false, 0, 0, 0, 256 + 4, 256 + 5, 0)); // v_max_f16
+        body3.extend_from_slice(&vop3(0x13a, 0, 0, false, 0, 0, 0, 256 + 7, 256 + 6, 0)); // v_min_f16
+        let ref3 = run_body(&body3, false, &cases);
+        let nat3 = run_body(&body3, true, &cases);
+        for (i, (&r, &n)) in ref3.iter().zip(&nat3).enumerate() {
+            assert_eq!(n, r, "Test3 rcp+sqrt+rsq+minmax case {i} ({:#010x}): native={n:#010x} vs f32ref={r:#010x}", cases[i]);
+        }
+    }
 }
