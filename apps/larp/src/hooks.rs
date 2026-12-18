@@ -1990,11 +1990,9 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 /// levels through its own jobs and sets its own views; a texture whose
 /// class has fewer levels is capped by the title after this, as before.
 extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
-    // Keep UI/unthresholded targets (n == 0) and close player-interaction drawables
-    // within 8.0 m of the camera (d2 <= 64.0: handheld 3D Smartphone while walking or
-    // driving, 3D ATM screen, player/close props) at band 3 so shrunken free-memory /
-    // 1024x576 DLSS viewport thresholds never collapse 1-mip screen textures to w == 0.
-    if n == 0 || (d2 >= 0.0 && d2 <= 64.0) {
+    // Textures with no distance thresholds (n == 0: UI/unthresholded targets)
+    // stay at finest band 3 without VRAM Governor downshift.
+    if n == 0 {
         return 3;
     }
     let x = d2 * scale;

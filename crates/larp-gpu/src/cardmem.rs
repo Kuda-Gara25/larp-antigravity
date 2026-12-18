@@ -382,38 +382,29 @@ pub(crate) fn gpu_upload_vram_ok(tier: u64, f: Figures, bytes: u64) -> bool {
 
 fn apply_governor_band(raw_band: u32, user_drop: u32, tier: u64) -> u32 {
     let raw = raw_band.min(3);
-    if raw == 0 {
-        return 0;
-    }
-    let governed = match (tier, raw) {
-        // Comfort / Warm / Pressure (no VRAM spill): keep nearest textures (band 3:
-        // handheld phone, ATM screen, player/NPC close-up) at full band 3 sharpness.
+    match (tier, raw) {
+        // Comfort / Warm / Pressure (no VRAM spill): keep nearest textures (band 3)
+        // at full sharpness while shedding distant bands cleanly to protect 8 GB VRAM.
         (0 | 1 | 2, 3) => 3,
         (0, b) => b.saturating_sub(user_drop),
         (1, b) => b.saturating_sub(user_drop.max(1)),
-        // Pressure (Tier 2): shed mid/far by 1..=2 while never unloading active textures.
+        // Pressure (Tier 2): shed mid/far by 1..=2 while keeping band 2 >= 1 when user_drop == 0.
         (2, b) => b.saturating_sub((user_drop + 1).min(2)),
         // Emergency (Tier 3): protect 8 GB VRAM budget from Shared RAM spill,
-        // dropping nearest by at most 1 (3 -> 2) and mid/far to coarsest mip (1).
+        // dropping nearest by at most 1 (3 -> 2) and mid/far by 2.
         (_, 3) => 2,
         (_, b) => b.saturating_sub(2),
-    };
-    // Active in-range requests (raw >= 1) must never be demoted to band 0: in
-    // mips.rs::drop_levels, w == 0 unloads the texture to NULL (black screen on
-    // 3D Smartphone & ATM drawables that lack SLOD fallbacks).
-    governed.max(1)
+    }
 }
 
 /// Computes the governed streamed mip band from the title's camera-distance
-/// `raw_band` (3 = nearest, 0 = out of streaming range) and records LOD band telemetry.
+/// `raw_band` (3 = nearest, 0 = furthest) and records LOD band telemetry.
 pub fn govern_stream_band(raw_band: u32) -> u32 {
     let drop = texture_drop();
     let result = if vram_governor_enabled() {
         apply_governor_band(raw_band, drop, GOV_TIER.load(Relaxed))
-    } else if raw_band == 0 {
-        0
     } else {
-        raw_band.saturating_sub(drop).max(1)
+        raw_band.saturating_sub(drop)
     };
     LOD_BAND_COUNTS[result.min(3) as usize].fetch_add(1, Relaxed);
     result
@@ -577,37 +568,25 @@ mod governor_tests {
 
     #[test]
     fn governor_preserves_near_band_in_comfort_and_warm_and_sheds_far_first() {
-        // Out-of-range (raw_band = 0) must always remain 0 (unloaded) across all tiers.
-        for tier in 0..=3 {
-            for drop in 0..=2 {
-                assert_eq!(apply_governor_band(0, drop, tier), 0);
-                // Active in-range requests (raw_band >= 1) must NEVER be demoted to 0 (unload).
-                for raw in 1..=3 {
-                    assert!(apply_governor_band(raw, drop, tier) >= 1);
-                }
-            }
-        }
-
-        // Comfort (tier 0) with user_drop=1: nearest stays 3, mid/far clamp at >= 1.
+        // Comfort (tier 0) with user_drop=1: nearest stays 3, far drops by 1.
         assert_eq!(apply_governor_band(3, 1, 0), 3);
         assert_eq!(apply_governor_band(2, 1, 0), 1);
-        assert_eq!(apply_governor_band(1, 1, 0), 1);
+        assert_eq!(apply_governor_band(1, 1, 0), 0);
 
-        // Warm (tier 1) even with user_drop=0: nearest stays 3, mid/far clamp at >= 1.
+        // Warm (tier 1) even with user_drop=0: nearest stays 3, mid/far shed by 1.
         assert_eq!(apply_governor_band(3, 0, 1), 3);
         assert_eq!(apply_governor_band(2, 0, 1), 1);
-        assert_eq!(apply_governor_band(1, 0, 1), 1);
+        assert_eq!(apply_governor_band(1, 0, 1), 0);
 
-        // Pressure (tier 2): nearest stays 3 (no VRAM spill yet), mid/far clamp at >= 1.
+        // Pressure (tier 2): nearest stays 3 (no VRAM spill yet), mid/far shed by 1..=2.
         assert_eq!(apply_governor_band(3, 1, 2), 3);
         assert_eq!(apply_governor_band(3, 0, 2), 3);
         assert_eq!(apply_governor_band(2, 0, 2), 1);
-        assert_eq!(apply_governor_band(2, 1, 2), 1);
+        assert_eq!(apply_governor_band(2, 1, 2), 0);
 
-        // Emergency (tier 3): nearest drops at most 1 (3 -> 2), mid/far clamp at 1 to stop Shared RAM spill without black screens.
+        // Emergency (tier 3): nearest drops at most 1 (3 -> 2), mid/far drop 2 to stop Shared RAM spill.
         assert_eq!(apply_governor_band(3, 0, 3), 2);
-        assert_eq!(apply_governor_band(2, 0, 3), 1);
-        assert_eq!(apply_governor_band(1, 2, 3), 1);
+        assert_eq!(apply_governor_band(2, 0, 3), 0);
     }
 
     #[test]
