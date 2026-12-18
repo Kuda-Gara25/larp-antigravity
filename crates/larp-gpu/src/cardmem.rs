@@ -383,15 +383,16 @@ pub(crate) fn gpu_upload_vram_ok(tier: u64, f: Figures, bytes: u64) -> bool {
 fn apply_governor_band(raw_band: u32, user_drop: u32, tier: u64) -> u32 {
     let raw = raw_band.min(3);
     match (tier, raw) {
-        // Comfort / Warm: keep nearest textures (band 3) at full sharpness,
-        // shed mid/far textures first under Warm pressure.
-        (0, 3) | (1, 3) => 3,
+        // Comfort / Warm / Pressure (no VRAM spill): keep nearest textures (band 3:
+        // handheld phone, ATM screen, player/NPC close-up) at full band 3 sharpness.
+        (0 | 1 | 2, 3) => 3,
         (0, b) => b.saturating_sub(user_drop),
         (1, b) => b.saturating_sub(user_drop.max(1)),
-        // Pressure: drop nearest by 1 level and aggressively shed mid/far.
-        (2, 3) => 3u32.saturating_sub(user_drop.max(1).min(1)),
-        (2, b) => b.saturating_sub((user_drop.max(1) + 1).min(2)),
-        // Emergency: protect 8 GB VRAM budget from Shared RAM spill.
+        // Pressure (Tier 2): shed mid/far by 1..=2 while keeping band 2 >= 1 when user_drop == 0.
+        (2, b) => b.saturating_sub((user_drop + 1).min(2)),
+        // Emergency (Tier 3): protect 8 GB VRAM budget from Shared RAM spill,
+        // dropping nearest by at most 1 (3 -> 2) and mid/far by 2.
+        (_, 3) => 2,
         (_, b) => b.saturating_sub(2),
     }
 }
@@ -577,12 +578,14 @@ mod governor_tests {
         assert_eq!(apply_governor_band(2, 0, 1), 1);
         assert_eq!(apply_governor_band(1, 0, 1), 0);
 
-        // Pressure (tier 2): nearest drops 1, far drops 2.
-        assert_eq!(apply_governor_band(3, 1, 2), 2);
+        // Pressure (tier 2): nearest stays 3 (no VRAM spill yet), mid/far shed by 1..=2.
+        assert_eq!(apply_governor_band(3, 1, 2), 3);
+        assert_eq!(apply_governor_band(3, 0, 2), 3);
+        assert_eq!(apply_governor_band(2, 0, 2), 1);
         assert_eq!(apply_governor_band(2, 1, 2), 0);
 
-        // Emergency (tier 3): all bands drop 2 to stop Shared RAM spill.
-        assert_eq!(apply_governor_band(3, 0, 3), 1);
+        // Emergency (tier 3): nearest drops at most 1 (3 -> 2), mid/far drop 2 to stop Shared RAM spill.
+        assert_eq!(apply_governor_band(3, 0, 3), 2);
         assert_eq!(apply_governor_band(2, 0, 3), 0);
     }
 

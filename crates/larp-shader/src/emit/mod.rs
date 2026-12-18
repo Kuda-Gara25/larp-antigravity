@@ -208,7 +208,8 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
+    let allowed = bitcode::opt::ALL | bitcode::opt::BITFIELD_FUSE | bitcode::opt::FMA_FUSE;
+    parsed.map_or(bitcode::opt::ALL, |n| n & allowed)
 }
 
 /// Gelombang 3 (v0.6-rc3, Solusi 3.1B): opt-in scoped float fast-math pass

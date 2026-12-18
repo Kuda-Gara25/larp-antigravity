@@ -2299,6 +2299,8 @@ thread_local! {
     pub(super) static TEST_HOST_NVIDIA: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// For tests on this thread: override [`native_f16_enabled`] directly.
     pub(super) static TEST_HOST_NATIVE_F16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: override [`native_f16_alu_enabled`] directly.
+    pub(super) static TEST_HOST_NATIVE_F16_ALU: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether the host supports D3D12 native 16-bit shader ops (`Native16BitShaderOpsSupported`).
@@ -2350,6 +2352,29 @@ pub fn native_f16_enabled() -> bool {
         return over;
     }
     host_native_f16()
+}
+
+/// Whether opt-in intermediate native `Ty::Half` ALU (`valu16_op`/`packed16`/`half_ssa`)
+/// is enabled (`LARP_NATIVE_F16_ALU=1`, default OFF).
+fn native_f16_alu_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(wanted) = TEST_HOST_NATIVE_F16_ALU.get() {
+        return wanted;
+    }
+    fn parse(value: Option<&str>) -> bool {
+        value
+            .map(str::trim)
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    }
+    #[cfg(test)]
+    {
+        parse(std::env::var("LARP_NATIVE_F16_ALU").ok().as_deref())
+    }
+    #[cfg(not(test))]
+    {
+        static OVERRIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *OVERRIDE.get_or_init(|| parse(std::env::var("LARP_NATIVE_F16_ALU").ok().as_deref()))
+    }
 }
 
 /// Cumulative Fase-3 shader lowering counters: `(native_f16_converted, vec_loads_coalesced)`.
@@ -5301,11 +5326,13 @@ impl<'a> Lower<'a> {
         )
     }
 
-    /// Whether this instruction may emit true native DXIL `Ty::Half` (`f16`)
-    /// ALU instructions: requires `native_f16_enabled()`, round-to-nearest-even
-    /// (`mode16 != Some(3)`), and non-denylisted shader hash (Invariant #3).
+    /// Whether this instruction may emit intermediate native DXIL `Ty::Half` ALU
+    /// (`valu16_op`/`packed16`/`half_ssa`). Opt-in via `LARP_NATIVE_F16_ALU=1`
+    /// (default OFF to avoid unfused `dx.op.tertiary.f16` FMad >65504 overflow NaNs
+    /// in skinned ped/prop motion-vector shaders; `f16_bits_native_rne` stays ON).
     fn can_use_native_f16(&self) -> bool {
         native_f16_enabled()
+            && native_f16_alu_enabled()
             && self.mode16 != Some(3)
             && !super::by_hash::fast_math_denied(super::by_hash::current_hash())
     }
@@ -16606,8 +16633,7 @@ mod int_image_load_tests {
         let sel = vop2(0x01, 6, 7, V + 6);
         let selected = binops(&emit_image_load_cs(&[cmp, rcp(0x2A), sel, mul, sel, ceil]));
         let sel_plain = binops(&emit_image_load_cs(&[cmp, rcp(0x2A), sel, mul, sel, mov]));
-        // BITFIELD_FUSE collapses `(ab >> 23) & 255` in `rcp_rounded` into 1 Ubfe(52) (-2 binops: 21 -> 19).
-        const CORRECTION: usize = 19;
+        const CORRECTION: usize = 21;
         assert_eq!(ceiled - plain, CORRECTION, "ceil(x * rcp(y)): {ceiled} vs {plain} binops");
         assert_eq!(selected - sel_plain, CORRECTION, "rcp, select, mul, select, ceil");
         assert!(far <= plain + 2, "two multiplies before the ceil: {far} vs {plain}");
@@ -16858,9 +16884,24 @@ mod int_image_load_tests {
         body.extend_from_slice(&vop3p(0x0E, 10, 256 + 9, 256 + 8, 256 + 7));
         body.push(vop1(0x00B, 0, 256 + 10)); // v_cvt_f32_f16 v0, v10
 
+        // Default production path (`LARP_NATIVE_F16_ALU` off): `v_fma_f16` / `v_pk_fma_f16`
+        // MUST route through exact f32 math (no `dx.op.tertiary.f16` >65504 overflow NaNs).
+        let was_f16 = super::TEST_HOST_NATIVE_F16.replace(Some(true));
+        let was_alu = super::TEST_HOST_NATIVE_F16_ALU.replace(Some(false));
+        let dxil_default = emit_image_load_cs(&body);
+        super::TEST_HOST_NATIVE_F16_ALU.set(was_alu);
+        super::TEST_HOST_NATIVE_F16.set(was_f16);
+        let default_names = dxil_names(&dxil_default);
+        assert!(
+            !default_names.iter().any(|n| n == "dx.op.tertiary.f16"),
+            "default path must NOT emit dx.op.tertiary.f16 (FMad half) in {default_names:?}"
+        );
+
         let before = super::NATIVE_F16_CONVERTED.load(std::sync::atomic::Ordering::Relaxed);
         let was_f16 = super::TEST_HOST_NATIVE_F16.replace(Some(true));
+        let was_alu = super::TEST_HOST_NATIVE_F16_ALU.replace(Some(true));
         let mut dxil_on = emit_image_load_cs(&body);
+        super::TEST_HOST_NATIVE_F16_ALU.set(was_alu);
         super::TEST_HOST_NATIVE_F16.set(was_f16);
         let after = super::NATIVE_F16_CONVERTED.load(std::sync::atomic::Ordering::Relaxed);
 
@@ -16887,9 +16928,11 @@ mod int_image_load_tests {
 
         // Denylisted shader hash (Invariant #3, PR #3251 SSR) MUST skip native f16 ALU.
         let was_f16 = super::TEST_HOST_NATIVE_F16.replace(Some(true));
+        let was_alu = super::TEST_HOST_NATIVE_F16_ALU.replace(Some(true));
         let _deny = crate::emit::by_hash::enter_hash(0x7168dd781ca7efb9);
         let dxil_denied = emit_image_load_cs(&body);
         drop(_deny);
+        super::TEST_HOST_NATIVE_F16_ALU.set(was_alu);
         super::TEST_HOST_NATIVE_F16.set(was_f16);
         assert!(
             !dxil_has_half_type(&dxil_denied),

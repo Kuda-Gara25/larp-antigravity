@@ -1990,16 +1990,15 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 /// levels through its own jobs and sets its own views; a texture whose
 /// class has fewer levels is capped by the title after this, as before.
 extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
+    // Textures with no distance thresholds (n == 0: UI/Scaleform/screen targets)
+    // must always stay at finest band 3 without VRAM Governor downshift.
+    if n == 0 {
+        return 3;
+    }
     let x = d2 * scale;
-    // With none the title reads nothing (the pointer need not be one).
-    let i = if n == 0 {
-        0
-    } else {
-        // SAFETY: the title's `n` thresholds, as the function it replaces
-        // reads them.
-        let thresholds = unsafe { std::slice::from_raw_parts(thresholds, n as usize) };
-        thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
-    };
+    // SAFETY: the title's `n` thresholds, as the function it replaces reads them.
+    let thresholds = unsafe { std::slice::from_raw_parts(thresholds, n as usize) };
+    let i = thresholds.iter().position(|&t| t > x).unwrap_or(n as usize);
     let band = 3u32.saturating_sub(i as u32);
     larp_hle::cardmem::govern_stream_band(band)
 }

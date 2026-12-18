@@ -817,10 +817,14 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let mut passes = super::shader_opt() & super::bitcode::opt::MODULE;
-        if super::fast_shader_math()
-            && !super::by_hash::fast_math_denied(super::by_hash::current_hash())
-        {
+        let allowed = super::bitcode::opt::MODULE
+            | super::bitcode::opt::BITFIELD_FUSE
+            | super::bitcode::opt::FMA_FUSE;
+        let mut passes = super::shader_opt() & allowed;
+        let denied = super::by_hash::fast_math_denied(super::by_hash::current_hash());
+        if denied {
+            passes &= !super::bitcode::opt::FMA_FUSE;
+        } else if super::fast_shader_math() {
             passes |= super::bitcode::opt::FAST_MATH;
         }
         if passes != 0 {

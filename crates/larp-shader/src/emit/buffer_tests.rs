@@ -1890,9 +1890,9 @@ mod gpu {
         words.push(vop2(0x1A, 2, 2, 128 + 8));
         words.push(vop2(0x1C, 1, 1, vgpr(2)));
         words.extend_from_slice(&mubuf_offen(0x0C, 3, 1, 8));
-        // v_lshrrev_b32 v0, 8, v3 (VOP2 op 0x16: src0=inline 8 (128+8), vsrc1=v3)
-        words.push(vop2(0x16, 0, 3, 128 + 8));
-        // v_and_b32 v0, 0xFF (literal 255), v0 (VOP2 op 0x1B: src0=255 literal, vsrc1=v0)
+        // v_lshrrev_b32 v0, 4, v3 (VOP2 op 0x16: src0=inline 4 (128+4), vsrc1=v3) -> k_shift=4 != width=8!
+        words.push(vop2(0x16, 0, 3, 128 + 4));
+        // v_and_b32 v0, 0xFF (literal 255), v0 (VOP2 op 0x1B: src0=255 literal, vsrc1=v0) -> width=8!
         words.push(vop2(0x1B, 0, 0, 255));
         words.push(0x0000_00FF);
         words.extend_from_slice(&mubuf_offen(0x1C, 0, 1, 8));
@@ -1928,7 +1928,7 @@ mod gpu {
         let cases: Vec<u32> = vec![0x1234_5678, 0xAABB_CCDD, 0x8000_FF00, 0x0000_0100, 0xFFFF_FFFF, 0];
         let got = run_uav_array(&host, &shader, &cases).expect("run_uav_array");
         for (&inp, &out) in cases.iter().zip(&got) {
-            let want = (inp >> 8) & 0xFF;
+            let want = (inp >> 4) & 0xFF;
             assert_eq!(out, want, "Ubfe mismatch on RTX 4060 for inp={inp:#010x}: got={out:#010x}, want={want:#010x}");
         }
     }
@@ -2007,13 +2007,17 @@ mod gpu {
                 io: StageIo::Cs(ComputeIo { rsrc2: (6 << 1) | (1 << 7), threads: [64, 1, 1] }),
                 code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
             };
-            struct Reset(Option<bool>);
+            struct Reset(Option<bool>, Option<bool>);
             impl Drop for Reset {
                 fn drop(&mut self) {
                     lower::TEST_HOST_NATIVE_F16.set(self.0);
+                    lower::TEST_HOST_NATIVE_F16_ALU.set(self.1);
                 }
             }
-            let _r = Reset(lower::TEST_HOST_NATIVE_F16.replace(Some(native_f16)));
+            let _r = Reset(
+                lower::TEST_HOST_NATIVE_F16.replace(Some(native_f16)),
+                lower::TEST_HOST_NATIVE_F16_ALU.replace(Some(native_f16)),
+            );
             let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
             let st = structure::structure(&p).expect("structure");
             let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");

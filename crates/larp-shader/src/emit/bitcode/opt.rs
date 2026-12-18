@@ -78,6 +78,13 @@ pub const FAST_MATH: u32 = 256;
 pub const FIRST: u32 = 32;
 /// Sink cheap single-use ALU/bitcast values to their use block after DCE.
 pub const REMAT: u32 = 512;
+/// Opt-in bitfield extraction fusion (`(x >> k) & mask -> Ubfe(52)`).
+/// Excluded from default `MODULE` (NVIDIA PTX/SASS fuses `lshr + and` natively).
+pub const BITFIELD_FUSE: u32 = 1024;
+/// Opt-in FMA contraction (`Add(Mul(a, b), c) -> FMad(46)`).
+/// Excluded from default `FAST_MATH` to prevent Kahan cancellation NaNs in
+/// dual-quaternion ped/prop skinning & G-buffer Motion Vectors.
+pub const FMA_FUSE: u32 = 2048;
 /// The default exact passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | LICM | REMAT;
 /// Every default exact pass.
@@ -524,7 +531,7 @@ impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
         let mut cached_tree: Option<Tree> = None;
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | LICM | FAST_MATH) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | LICM | FAST_MATH | BITFIELD_FUSE | FMA_FUSE) != 0 {
             let mut effects = self.effects();
             for _ in 0..4 {
                 let mut changed = if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | FAST_MATH) != 0 {
@@ -532,8 +539,8 @@ impl Module {
                 } else {
                     false
                 };
-                if passes & (FOLD | FAST_MATH) != 0
-                    && self.fuse_ops(passes & FOLD != 0, passes & FAST_MATH != 0)
+                if passes & (BITFIELD_FUSE | FMA_FUSE) != 0
+                    && self.fuse_ops(passes & BITFIELD_FUSE != 0, passes & FMA_FUSE != 0)
                 {
                     effects = self.effects();
                     changed = true;
@@ -758,9 +765,12 @@ impl Module {
     /// An f32 constant's value, if `v` is one.
     fn float_k(&self, v: V) -> Option<f32> {
         let V::Const(i) = v else { return None };
-        let (_, Const::Float(bits)) = &self.consts[i as usize] else {
+        let (ty, Const::Float(bits)) = &self.consts[i as usize] else {
             return None;
         };
+        if !matches!(self.types[ty.0 as usize], TypeDef::Float) {
+            return None;
+        }
         Some(f32::from_bits(*bits))
     }
 
@@ -3121,7 +3131,7 @@ mod tests {
         s.m.terminate(then_b, Term::Br(merge_b));
         s.m.terminate(merge_b, Term::Ret);
 
-        s.m.optimise(ALL | FAST_MATH);
+        s.m.optimise(ALL | FAST_MATH | BITFIELD_FUSE | FMA_FUSE);
 
         // Verify BITFIELD_FUSE emitted Ubfe (54), FMA_FUSE emitted FMad (46) for f32 & f16,
         // and DOM_TABLE_CSE collapsed the duplicate t253 load across entry -> then_b.
@@ -3185,10 +3195,38 @@ mod tests {
         m.call(entry, put, vec![sum]);
         m.terminate(entry, Term::Ret);
 
-        m.optimise(ALL); // FAST_MATH NOT set (Invariant #3 / denylist behavior)
+        m.optimise(ALL | FAST_MATH); // FMA_FUSE is opt-in and must NOT fire under default ALL | FAST_MATH
         assert!(
-            !m.funcs.iter().any(|f| f.name == "dx.op.tertiary.f32"),
-            "FMA_FUSE must NOT fire when FAST_MATH is off"
+            !m.funcs.iter().any(|f| f.name == "dx.op.tertiary.f32" || f.name == "dx.op.tertiary.f16"),
+            "FMA_FUSE must NOT fire by default under ALL | FAST_MATH"
+        );
+    }
+
+    #[test]
+    fn bitfield_fuse_off_by_default_under_all() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let voidt = m.void();
+        let entry = m.new_block();
+        let fn_in = m.func_ty(i32t, vec![i32t]);
+        m.ptr(fn_in);
+        let get = m.function("dx.op.loadInput.i32", fn_in, Some(Attr::ReadNone), false);
+        let k0 = m.i32(0);
+        let x = m.call(entry, get, vec![k0]);
+        let k4 = m.i32(4);
+        let kmask = m.i32(0xFF);
+        let shr = m.bin(entry, Bin::LShr, x, k4);
+        let masked = m.bin(entry, Bin::And, shr, kmask);
+        let fn_out = m.func_ty(voidt, vec![i32t]);
+        m.ptr(fn_out);
+        let put = m.function("dx.op.storeOutput.i32", fn_out, Some(Attr::NoUnwind), false);
+        m.call(entry, put, vec![masked]);
+        m.terminate(entry, Term::Ret);
+
+        m.optimise(ALL | FAST_MATH);
+        assert!(
+            !m.funcs.iter().any(|f| f.name == "dx.op.tertiary.i32"),
+            "BITFIELD_FUSE must NOT fire by default under ALL | FAST_MATH"
         );
     }
 
