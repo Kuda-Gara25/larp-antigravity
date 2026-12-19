@@ -1628,7 +1628,16 @@ pub(crate) fn let_go_idle() {
             })
             .map(|(key, _)| *key)
             .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        idle.into_iter()
+            .filter_map(|key| {
+                let shadow = map.remove(&key)?;
+                // Notify descriptor stage sequence while holding `LOOSE` so
+                // cross-frame `CopyMemo` weak caches selectively invalidate
+                // this range before the shadow is retired.
+                crate::descriptor::stage::changed(key.0, key.0.saturating_add(key.1));
+                Some(shadow)
+            })
+            .collect()
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());

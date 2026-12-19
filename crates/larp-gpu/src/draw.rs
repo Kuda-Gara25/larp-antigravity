@@ -569,8 +569,9 @@ impl Asker {
     }
 }
 
-/// Slots of a [`Memo`].
-const MEMO_SLOTS: usize = 64;
+/// Slots of a [`Memo`] (power of two; 256 slots ≈ 6 KiB per list, cleared on
+/// list reset/frame change so no idle shadows are pinned).
+const MEMO_SLOTS: usize = 256;
 
 /// The host copies `crate::shadow::find` gave a list's draws, by (address,
 /// length), one per slot by a hash of the two (a later answer takes the
@@ -642,8 +643,9 @@ impl Memo {
         if self.slots.is_empty() {
             self.slots.resize_with(MEMO_SLOTS, || None);
         }
+        const MEMO_SHIFT: u32 = 64 - MEMO_SLOTS.trailing_zeros();
         let h = (address ^ address >> 17 ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let i = (h >> 58) as usize % MEMO_SLOTS;
+        let i = ((h >> MEMO_SHIFT) as usize) & (MEMO_SLOTS - 1);
         if let Some((a, l, shadow)) = &self.slots[i]
             && *a == address
             && *l == len

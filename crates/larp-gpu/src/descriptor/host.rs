@@ -2950,11 +2950,12 @@ fn stage_empty_views_enabled() -> bool {
     })
 }
 
-/// Geometry of a thread's 4-way set-associative cross-list shadow lookup memo
-/// (`256 sets × 4 ways = 1024` slots, selective invalidation up to 128 stage changes).
-const COPY_MEMO_SETS: usize = 256;
+/// Geometry of a thread's 4-way set-associative cross-list/cross-frame shadow
+/// lookup memo (`512 sets × 4 ways = 2048` slots, selective invalidation up to
+/// 256 stage changes).
+const COPY_MEMO_SETS: usize = 512;
 const COPY_MEMO_WAYS: usize = 4;
-const COPY_MEMO_MAX_DELTA: usize = 128;
+const COPY_MEMO_MAX_DELTA: usize = 256;
 
 /// Gelombang 2 (Masalah 5A/5B): lock-free counters for `CopyMemo` & descriptor heap peaks.
 static COPY_MEMO_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3040,8 +3041,9 @@ impl<T> CopyMemo<T> {
     }
 
     fn set_index(address: u64, len: u64) -> usize {
+        const SHIFT: u32 = 64 - COPY_MEMO_SETS.trailing_zeros();
         let h = (address ^ (address >> 17) ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        ((h >> 56) as usize) & (COPY_MEMO_SETS - 1)
+        ((h >> SHIFT) as usize) & (COPY_MEMO_SETS - 1)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3053,46 +3055,45 @@ impl<T> CopyMemo<T> {
         address: u64,
         len: u64,
         mut read_seq: impl FnMut() -> u64,
-        mut read_frame: impl FnMut() -> u64,
+        mut _read_frame: impl FnMut() -> u64,
         mut changes_in_fn: impl FnMut(u64, u64, &mut [(u64, u64)]) -> Option<usize>,
         on_hit: impl FnOnce(&T),
         lookup: impl FnOnce(u64, u64) -> Option<std::sync::Arc<T>>,
     ) -> Option<std::sync::Arc<T>> {
-        if self.frame != frame_before {
-            self.clear();
-            self.list = list;
-            self.seq = seq_before;
-            self.frame = frame_before;
-        } else {
-            self.list = list;
-            if self.seq != seq_before {
-                if self.filled == 0 {
-                    self.seq = seq_before;
-                } else {
-                    let mut ranges = [(0u64, 0u64); COPY_MEMO_MAX_DELTA];
-                    if let Some(n) = changes_in_fn(self.seq, seq_before, &mut ranges) {
-                        let active = &ranges[..n];
-                        if !active.is_empty() {
-                            for set in &mut self.sets {
-                                for way in &mut set.ways {
-                                    if let Some((a, l, _)) = way {
-                                        let a_end = a.saturating_add((*l).max(1));
-                                        if active.iter().any(|&(start, end)| *a < end && start < a_end) {
-                                            *way = None;
-                                            self.filled -= 1;
-                                        }
+        // Cross-frame retention (v0.8.5): every `shadow` mutation—including
+        // `let_go_idle` eviction—advances `stage::seq()` and logs its exact
+        // `(start, end)` range. Keep warm `Weak<Shadow>` entries across frame
+        // boundaries and rely on exact `stage::seq()` range invalidation plus
+        // post-upgrade `read_seq() == seq_before` verification.
+        self.list = list;
+        self.frame = frame_before;
+        if self.seq != seq_before {
+            if self.filled == 0 {
+                self.seq = seq_before;
+            } else {
+                let mut ranges = [(0u64, 0u64); COPY_MEMO_MAX_DELTA];
+                if let Some(n) = changes_in_fn(self.seq, seq_before, &mut ranges) {
+                    let active = &ranges[..n];
+                    if !active.is_empty() {
+                        for set in &mut self.sets {
+                            for way in &mut set.ways {
+                                if let Some((a, l, _)) = way {
+                                    let a_end = a.saturating_add((*l).max(1));
+                                    if active.iter().any(|&(start, end)| *a < end && start < a_end) {
+                                        *way = None;
+                                        self.filled -= 1;
                                     }
                                 }
                             }
                         }
-                        self.seq = seq_before;
-                        COPY_MEMO_RANGE_SAVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    } else {
-                        self.clear();
-                        self.list = list;
-                        self.seq = seq_before;
-                        self.frame = frame_before;
                     }
+                    self.seq = seq_before;
+                    COPY_MEMO_RANGE_SAVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.clear();
+                    self.list = list;
+                    self.seq = seq_before;
+                    self.frame = frame_before;
                 }
             }
         }
@@ -3106,11 +3107,11 @@ impl<T> CopyMemo<T> {
                 && *l == len
             {
                 if let Some(arc) = weak.upgrade() {
-                    // Re-validate stage sequence and frame after upgrading the weak
+                    // Re-validate stage sequence after upgrading the weak
                     // handle: a concurrent stage::changed() between the initial
                     // sequence read and the hit can leave the old Arc alive via
                     // another list, so Weak::upgrade() alone cannot prove freshness.
-                    if read_seq() == seq_before && read_frame() == frame_before {
+                    if read_seq() == seq_before {
                         COPY_MEMO_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         self.sets[idx].hand = ((w + 1) & (COPY_MEMO_WAYS - 1)) as u8;
                         on_hit(&arc);
@@ -3129,10 +3130,10 @@ impl<T> CopyMemo<T> {
         }
         COPY_MEMO_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let found = lookup(address, len)?;
-        // Only populate the cache if neither the stage sequence nor the frame
-        // advanced while `lookup` ran; otherwise discard stale entries without
-        // caching a potentially superseded mapping.
-        if read_seq() == seq_before && read_frame() == frame_before {
+        // Only populate the cache if the stage sequence did not advance while
+        // `lookup` ran; otherwise discard stale entries without caching a
+        // potentially superseded mapping.
+        if read_seq() == seq_before {
             let set = &mut self.sets[idx];
             if let Some(empty_w) = set.ways.iter().position(Option::is_none) {
                 set.ways[empty_w] = Some((address, len, std::sync::Arc::downgrade(&found)));
@@ -5434,20 +5435,50 @@ mod tests {
         });
         assert_eq!(v2.as_deref(), Some(&20));
 
-        // Frame change invalidates cache.
+        // Frame change with unchanged stage::seq preserves warm Weak<Shadow>
+        // entries across frames (v0.8.5) and invokes `on_hit` (`used_again`).
         let v3 = memo.get_or_insert_with(0x1000, 2, 11, 0xA000, 64, || 2, || 11, |_, _, _| None, |_| hits += 1, |_, _| {
             misses += 1;
             Some(c.clone())
         });
-        assert_eq!(v3.as_deref(), Some(&30));
+        assert_eq!(v3.as_deref(), Some(&20));
 
-        // Switching list within the SAME frame & seq preserves cached Weak<Shadow> entries (Wave 2.2).
-        let v4 = memo.get_or_insert_with(0x2000, 2, 11, 0xA000, 64, || 2, || 11, |_, _, _| None, |_| hits += 1, |_, _| {
+        // Switching list across frames with unchanged seq still hits the warm entry.
+        let v4 = memo.get_or_insert_with(0x2000, 2, 12, 0xA000, 64, || 2, || 12, |_, _, _| None, |_| hits += 1, |_, _| {
             misses += 1;
             Some(d.clone())
         });
-        assert_eq!(v4.as_deref(), Some(&30));
-        assert_eq!((misses, hits), (4, 1));
+        assert_eq!(v4.as_deref(), Some(&20));
+        assert_eq!((misses, hits), (3, 2));
+
+        // Cross-frame stage::seq change with an overlapping range invalidates the
+        // entry and falls back to a fresh lookup.
+        let v5 = memo.get_or_insert_with(
+            0x2000,
+            3,
+            13,
+            0xA000,
+            64,
+            || 3,
+            || 13,
+            |_, _, out| {
+                out[0] = (0xA000, 0xA040);
+                Some(1)
+            },
+            |_| hits += 1,
+            |_, _| {
+                misses += 1;
+                Some(c.clone())
+            },
+        );
+        assert_eq!(v5.as_deref(), Some(&30));
+        assert_eq!((misses, hits), (4, 2));
+
+        // Verify `set_index` addresses the upper half of the 512-set table (>= 256).
+        assert!(
+            (0..2048u64).any(|i| CopyMemo::<u64>::set_index(0x10_0000 + i * 0x1000, 0x100) >= 256),
+            "set_index must utilize all COPY_MEMO_SETS (0..512)"
+        );
 
         // Per-list clear_for(list != 0) is a safe no-op; global clear_for(0) clears everything.
         memo.clear_for(0x1000);
@@ -5962,13 +5993,16 @@ mod tests {
         assert!(Arc::ptr_eq(&got_race, &fresh_after_race));
         assert_eq!(memo.filled, 0);
 
-        // Frame change performs full clear, while list change in the same frame preserves entries (Wave 2.2).
+        // Frame change and list change with unchanged seq both preserve warm entries (v0.8.5),
+        // while a stage::seq overflow (`None`) still falls back to a full clear.
         let _ = memo.get_or_insert_with(0x1000, 41, 10, keys[0].0, keys[0].1, || 41, || 10, |_, _, _| Some(0), |_| {}, |_, _| Some(owners[0].clone()));
         assert_eq!(memo.filled, 1);
         let _ = memo.get_or_insert_with(0x1000, 41, 11, keys[1].0, keys[1].1, || 41, || 11, |_, _, _| Some(0), |_| {}, |_, _| Some(owners[1].clone()));
-        assert_eq!(memo.filled, 1);
-        let _ = memo.get_or_insert_with(0x2000, 41, 11, keys[2].0, keys[2].1, || 41, || 11, |_, _, _| Some(0), |_| {}, |_, _| Some(owners[2].clone()));
         assert_eq!(memo.filled, 2);
+        let _ = memo.get_or_insert_with(0x2000, 41, 12, keys[2].0, keys[2].1, || 41, || 12, |_, _, _| Some(0), |_| {}, |_, _| Some(owners[2].clone()));
+        assert_eq!(memo.filled, 3);
+        let _ = memo.get_or_insert_with(0x2000, 500, 13, keys[3].0, keys[3].1, || 500, || 13, |_, _, _| None, |_| {}, |_, _| Some(owners[3].clone()));
+        assert_eq!(memo.filled, 1);
         memo.clear_for(0);
         assert_eq!(memo.filled, 0);
     }
