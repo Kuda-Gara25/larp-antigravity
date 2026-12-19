@@ -3010,6 +3010,8 @@ pub(crate) fn object_unmapped(resource: crate::object::This) {
         add(UNMAP_HOST, 1);
         if stated {
             lock_written(resource, mode, flagged, wrote);
+        } else {
+            note_unmap_host_skipped(resource, mode, flagged, wrote);
         }
         return;
     }
@@ -3197,13 +3199,47 @@ fn note_lock_written_host(address: u64, desc: &D3D12_RESOURCE_DESC, mode: u8, fl
     if trace_screen_enabled() {
         let w = desc.Width;
         let h = desc.Height;
-        if (128..=2048).contains(&w) && (128..=2048).contains(&h) {
+        let key = (w, h, desc.MipLevels, desc.Format.0, mode, flagged, wrote);
+        static SEEN: OnceLock<Mutex<std::collections::HashMap<(u64, u32, u16, i32, u8, bool, bool), u64>>> = OnceLock::new();
+        let count = {
+            let mut map = SEEN.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+            let c = map.entry(key).or_insert(0);
+            *c += 1;
+            *c
+        };
+        if count <= 3 || count % 200 == 0 {
             let frame = crate::frame::current();
             write_screen_trace(&format!(
-                "[LOCK_HOST] frame={frame} addr={address:#x} size={w}x{h} mips={} fmt={} mode={mode} flagged={flagged} wrote={wrote}",
+                "[LOCK_HOST] frame={frame} count={count} addr={address:#x} size={w}x{h} mips={} fmt={} mode={mode} flagged={flagged} wrote={wrote}",
                 desc.MipLevels, desc.Format.0
             ));
         }
+    }
+}
+
+fn note_unmap_host_skipped(resource: crate::object::This, mode: u8, flagged: bool, wrote: bool) {
+    if !trace_screen_enabled() {
+        return;
+    }
+    let Some(host) = crate::resource::host_copy_made(resource) else {
+        return;
+    };
+    // SAFETY: `host.texture` is a live host D3D12 resource.
+    let desc = unsafe { host.texture.GetDesc() };
+    let key = (desc.Width, desc.Height, desc.MipLevels, desc.Format.0, mode, flagged, wrote);
+    static SEEN: OnceLock<Mutex<std::collections::HashMap<(u64, u32, u16, i32, u8, bool, bool), u64>>> = OnceLock::new();
+    let count = {
+        let mut map = SEEN.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        let c = map.entry(key).or_insert(0);
+        *c += 1;
+        *c
+    };
+    if count <= 3 || count % 200 == 0 {
+        let frame = crate::frame::current();
+        write_screen_trace(&format!(
+            "[UNMAP_HOST_SKIP] frame={frame} count={count} size={}x{} mips={} fmt={} mode={mode} flagged={flagged} wrote={wrote}",
+            desc.Width, desc.Height, desc.MipLevels, desc.Format.0
+        ));
     }
 }
 
