@@ -2952,15 +2952,17 @@ fn stage_empty_views_enabled() -> bool {
 
 /// Geometry of a thread's 4-way set-associative cross-list/cross-frame shadow
 /// lookup memo (`512 sets × 4 ways = 2048` slots, selective invalidation up to
-/// 256 stage changes).
+/// 512 stage changes).
 const COPY_MEMO_SETS: usize = 512;
 const COPY_MEMO_WAYS: usize = 4;
-const COPY_MEMO_MAX_DELTA: usize = 256;
+const COPY_MEMO_MAX_DELTA: usize = 512;
 
 /// Gelombang 2 (Masalah 5A/5B): lock-free counters for `CopyMemo` & descriptor heap peaks.
 static COPY_MEMO_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static COPY_MEMO_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static COPY_MEMO_RANGE_SAVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COPY_MEMO_OVERFLOW_CLEARS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COPY_MEMO_DEAD_WEAK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static EMPTY_VIEWS_STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PEAK_SINGLES_USED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -2971,6 +2973,15 @@ pub(crate) fn wave2_copy_memo_stats() -> (u64, u64, u64) {
         COPY_MEMO_HITS.load(Relaxed),
         COPY_MEMO_MISSES.load(Relaxed),
         COPY_MEMO_RANGE_SAVED.load(Relaxed),
+    )
+}
+
+/// v0.8.6 breakdown of `CopyMemo` miss causes (`overflow_clears`, `dead_weak`).
+pub(crate) fn v086_copy_memo_breakdown() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        COPY_MEMO_OVERFLOW_CLEARS.load(Relaxed),
+        COPY_MEMO_DEAD_WEAK.load(Relaxed),
     )
 }
 
@@ -3090,6 +3101,7 @@ impl<T> CopyMemo<T> {
                     self.seq = seq_before;
                     COPY_MEMO_RANGE_SAVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 } else {
+                    COPY_MEMO_OVERFLOW_CLEARS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     self.clear();
                     self.list = list;
                     self.seq = seq_before;
@@ -3123,6 +3135,7 @@ impl<T> CopyMemo<T> {
                 }
                 // The cached target was evicted: clear the dead weak entry and fall
                 // through to a fresh lookup.
+                COPY_MEMO_DEAD_WEAK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.sets[idx].ways[w] = None;
                 self.filled -= 1;
                 break;
@@ -4131,9 +4144,10 @@ fn make_event_found(
     let host = host()?;
     let (hosted, words) = match found {
         Ok(found) => found,
-        Err(_miss) => {
+        Err(miss) => {
+            crate::texevents::note_tex_miss(miss);
             #[cfg(feature = "diagnostics")]
-            crate::nullviews::made(match _miss {
+            crate::nullviews::made(match miss {
                 crate::texevents::Miss::NoEntry => crate::nullviews::NO_ENTRY,
                 crate::texevents::Miss::Other => crate::nullviews::OTHER_DESC,
                 crate::texevents::Miss::NoMemory => crate::nullviews::NO_MEMORY,
@@ -4151,6 +4165,9 @@ fn make_event_found(
     };
     let mut desc = srv_desc(&words);
     if !fits(texture, Some(&mut desc.Format), false, &[]) || !in_texture(texture, &view_words(&desc), 4, false) {
+        // SAFETY: `texture` is a live host D3D12 resource.
+        let rdesc = unsafe { texture.GetDesc() };
+        crate::texevents::note_tex_refused_fit(&rdesc, &words);
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;

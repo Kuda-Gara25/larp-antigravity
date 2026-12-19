@@ -79,20 +79,21 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 /// How long a mapped chunk stands with no user before it is unmapped in Comfort tier (2.0 s).
 const IDLE_US: u64 = 2_000_000;
 /// Adaptive idle timeouts under Warm / Pressure / Emergency VRAM Governor tiers.
-/// v0.7.1 (S3-FIFO anti-thrashing): disable early eviction in Tier 1 Warm (`2.0s`), raise
-/// Pressure (`1.5s`) and Emergency (`1.0s`), and apply exponential backoff (`2s->4s->8s`;
-/// Emergency `1.5s->2.5s->4s`) when a chunk is re-mapped within `REMAP_COOLDOWN_US`.
+/// v0.8.6 (anti-thrash tuning): keep Pressure at `2.0s` and Emergency at `1.75s`
+/// so brief camera turns never unmap & remap live geometry, with S3-FIFO backoff
+/// (`2s->4s->8s` in Tier 0..=2; `2.5s->4.5s->8s` in Tier >= 3) and bounded per-send
+/// `UpdateTileMappings` batches (`32` normal / `48` emergency).
 const IDLE_WARM_US: u64 = 2_000_000;
-const IDLE_PRESSURE_US: u64 = 1_500_000;
-const IDLE_EMERGENCY_US: u64 = 1_000_000;
+const IDLE_PRESSURE_US: u64 = 2_000_000;
+const IDLE_EMERGENCY_US: u64 = 1_750_000;
 /// If a chunk is unmapped and re-requested within this window, escalate its protection level
 /// (ISCA 2019 / S3-FIFO anti-thrashing exponential backoff).
 const REMAP_COOLDOWN_US: u64 = 8_000_000;
 /// Per-submission batch caps for idle scans (per thrash level) and total idle unmaps.
 const THRASH_LEVELS: usize = 4;
 const MAX_IDLE_SCANS: usize = 256;
-const MAX_IDLE_UNMAPS_PER_SEND: usize = 64;
-const MAX_IDLE_UNMAPS_EMERGENCY: usize = 128;
+const MAX_IDLE_UNMAPS_PER_SEND: usize = 32;
+const MAX_IDLE_UNMAPS_EMERGENCY: usize = 48;
 
 /// Adaptive idle timeout in microseconds by VRAM Governor pressure tier.
 fn adaptive_idle_us(tier: u64, adaptive: bool) -> u64 {
@@ -108,16 +109,16 @@ fn adaptive_idle_us(tier: u64, adaptive: bool) -> u64 {
 }
 
 /// Effective idle timeout for an individual chunk, honoring S3-FIFO exponential backoff
-/// (`thrash_level` `0..=3`: `2s -> 4s -> 8s` in Tier 0..=2, `1.5s -> 2.5s -> 4s` in Tier >= 3).
+/// (`thrash_level` `0..=3`: `2s -> 4s -> 8s` in Tier 0..=2, `2.5s -> 4.5s -> 8s` in Tier >= 3).
 fn chunk_idle_timeout_us(tier: u64, adaptive: bool, thrash_level: u8) -> u64 {
     if !adaptive {
         return IDLE_US;
     }
     match thrash_level {
         0 => adaptive_idle_us(tier, true),
-        1 => if tier >= 3 { 1_500_000 } else { 2_000_000 },
-        2 => if tier >= 3 { 2_500_000 } else { 4_000_000 },
-        _ => if tier >= 3 { 4_000_000 } else { 8_000_000 },
+        1 => if tier >= 3 { 2_500_000 } else { 2_000_000 },
+        2 => if tier >= 3 { 4_500_000 } else { 4_000_000 },
+        _ => 8_000_000,
     }
 }
 
@@ -819,16 +820,16 @@ mod span_tests {
         assert_eq!(adaptive_idle_us(2, false), IDLE_US);
 
         // S3-FIFO exponential backoff by thrash_level (`0..=3`):
-        // Tier 0..=2: 2.0s -> 4.0s -> 8.0s; Tier >= 3: 1.5s -> 2.5s -> 4.0s.
+        // Tier 0..=2: 2.0s -> 4.0s -> 8.0s; Tier >= 3: 2.5s -> 4.5s -> 8.0s.
         assert_eq!(chunk_idle_timeout_us(1, true, 0), IDLE_WARM_US);
         assert_eq!(chunk_idle_timeout_us(2, true, 0), IDLE_PRESSURE_US);
         assert_eq!(chunk_idle_timeout_us(2, true, 1), 2_000_000);
         assert_eq!(chunk_idle_timeout_us(2, true, 2), 4_000_000);
         assert_eq!(chunk_idle_timeout_us(2, true, 3), 8_000_000);
         assert_eq!(chunk_idle_timeout_us(3, true, 0), IDLE_EMERGENCY_US);
-        assert_eq!(chunk_idle_timeout_us(3, true, 1), 1_500_000);
-        assert_eq!(chunk_idle_timeout_us(3, true, 2), 2_500_000);
-        assert_eq!(chunk_idle_timeout_us(3, true, 3), 4_000_000);
+        assert_eq!(chunk_idle_timeout_us(3, true, 1), 2_500_000);
+        assert_eq!(chunk_idle_timeout_us(3, true, 2), 4_500_000);
+        assert_eq!(chunk_idle_timeout_us(3, true, 3), 8_000_000);
         assert_eq!(chunk_idle_timeout_us(2, false, 2), IDLE_US);
 
         assert_eq!(max_idle_unmaps_for_tier(0, false), usize::MAX);
@@ -845,9 +846,9 @@ mod span_tests {
         for c in 0..(MAX_IDLE_SCANS as u32 + 44) {
             queues[3].push_back((now - 2_000_000, 1, c));
         }
-        // Add two due thrash_level 0 chunks idle for 1.6s (due at Tier 2 1.5s).
-        queues[0].push_back((now - 1_600_000, 2, 10));
-        queues[0].push_back((now - 1_550_000, 2, 11));
+        // Add two due thrash_level 0 chunks idle for 2.1s / 2.05s (due at Tier 2 2.0s).
+        queues[0].push_back((now - 2_100_000, 2, 10));
+        queues[0].push_back((now - 2_050_000, 2, 11));
 
         let mut evicted = Vec::new();
         drain_idle_level_queues(&mut queues, now, 2, true, MAX_IDLE_UNMAPS_PER_SEND, |_, id, c, lvl, _| {

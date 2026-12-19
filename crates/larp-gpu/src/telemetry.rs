@@ -460,6 +460,16 @@ impl SessionState {
         let barriers_coalesced = crate::barriers::wave1_coalesced();
         let (copy_memo_hits, copy_memo_misses, copy_memo_range_saved) =
             crate::descriptor::host::wave2_copy_memo_stats();
+        let (copy_memo_overflow_clears, copy_memo_dead_weak) =
+            crate::descriptor::host::v086_copy_memo_breakdown();
+        let (
+            tex_miss_no_entry,
+            tex_miss_other,
+            tex_miss_creation,
+            tex_refused_fit,
+            lock_written_host,
+            mip_shown_15,
+        ) = crate::texevents::v086_screen_diag_stats();
         let (empty_views_staged, peak_singles_used, peak_staged_used) =
             crate::descriptor::host::wave2_descriptor_stats();
         let (layout_cache_hits, layout_cache_misses) = crate::tablefill::wave2_layout_cache_stats();
@@ -550,12 +560,13 @@ impl SessionState {
                 "  \"queue_submits\": {{\"graphics\":{},\"compute\":{},\"compute_waits\":{}}},\n",
                 "  \"pipeline_pack\": {{\"hits\":{},\"misses\":{},\"entries\":{}}},\n",
                 "  \"v06_wave1\": {{\"sparse_adaptive_unmaps\":{},\"sparse_thrash_saved\":{},\"gpu_upload_promoted\":{},\"gpu_upload_fallbacks\":{},\"gpu_upload_live_mb\":{},\"barriers_coalesced\":{}}},\n",
-                "  \"v06_wave2\": {{\"copy_memo_hits\":{},\"copy_memo_misses\":{},\"layout_cache_hits\":{},\"layout_cache_misses\":{},\"indirect_sig_hits\":{},\"copy_memo_range_saved\":{},\"empty_views_staged\":{},\"peak_singles_used\":{},\"peak_staged_used\":{}}},\n",
+                "  \"v06_wave2\": {{\"copy_memo_hits\":{},\"copy_memo_misses\":{},\"layout_cache_hits\":{},\"layout_cache_misses\":{},\"indirect_sig_hits\":{},\"copy_memo_range_saved\":{},\"copy_memo_overflow_clears\":{},\"copy_memo_dead_weak\":{},\"empty_views_staged\":{},\"peak_singles_used\":{},\"peak_staged_used\":{}}},\n",
                 "  \"v06_wave3\": {{\"licm_hoisted\":{},\"fast_math_simplified\":{},\"fast_shader_math\":{},\"rt_skip_procedural_sites\":{}}},\n",
                 "  \"v07_wave1\": {{\"placement_mode\":\"{}\",\"soft_cpuset_binds\":{},\"hard_affinity_binds\":{},\"sendprep_splits\":{},\"sendprep_groups\":{},\"sendprep_3plus_splits\":{},\"telemetry_ecoqos\":{}}},\n",
                 "  \"v07_wave2\": {{\"shader_replace_usable\":{},\"shader_replace_applied\":{},\"shader_replace_refused\":{},\"foliage_6539_loaded\":{},\"foliage_64ea_loaded\":{},\"foliage_6539_applied\":{},\"foliage_64ea_applied\":{},\"depth_twin_eligible\":{},\"depth_twin_materialized\":{},\"depth_twin_saved_mb\":{:.1},\"depth_twin_live_mb\":{:.1},\"depth_twin_never_written\":{},\"stream_refusals\":{},\"stream_refused_mb\":{:.1}}},\n",
                 "  \"v07_wave3\": {{\"native_f16\":{},\"native_f16_ops\":{},\"remat_moved\":{},\"vec_loads_coalesced\":{},\"rt_blas_compacted\":{},\"rt_blas_saved_mb\":{:.1}}},\n",
                 "  \"v08_wave1\": {{\"upload_arenas_reused\":{},\"upload_arenas_trimmed\":{},\"fg_hires_pacer\":{},\"fg_double_present_prevented\":{},\"tier1_gameplay_pauses\":{}}},\n",
+                "  \"v086_tex_diag\": {{\"tex_miss_no_entry\":{},\"tex_miss_other\":{},\"tex_miss_creation\":{},\"tex_refused_fit\":{},\"lock_written_host\":{},\"mip_shown_15\":{}}},\n",
                 "  \"stall_breakdown\": {{\"pipeline_wait\":{},\"vram_spill\":{},\"frame_stall\":{}}},\n",
                 "  \"draw_buckets\": {{\"light\":{},\"medium\":{},\"dense\":{},\"extreme\":{}}},\n",
                 "  \"active_config\": {{\"rr_active\":{},\"upscaler\":\"{}\",\"upscaler_scale\":\"{}\",\"dlss_preset\":\"{}\",\"frame_gen\":\"{}\",\"resolution\":\"{}\",\"view_heap_limit\":{}}},\n",
@@ -609,6 +620,8 @@ impl SessionState {
             layout_cache_misses,
             indirect_sig_hits,
             copy_memo_range_saved,
+            copy_memo_overflow_clears,
+            copy_memo_dead_weak,
             empty_views_staged,
             peak_singles_used,
             peak_staged_used,
@@ -648,6 +661,12 @@ impl SessionState {
             fg_hires_pacer,
             fg_double_present_prevented,
             tier1_gameplay_pauses,
+            tex_miss_no_entry,
+            tex_miss_other,
+            tex_miss_creation,
+            tex_refused_fit,
+            lock_written_host,
+            mip_shown_15,
             self.total_pipeline_waits,
             self.total_vram_spills,
             self.total_frame_stalls,

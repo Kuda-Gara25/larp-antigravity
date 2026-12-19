@@ -257,8 +257,24 @@ fn pager_yield_enabled() -> bool {
     *ENABLED.get_or_init(|| parse_pager_yield(std::env::var("LARP_PAGER_YIELD").ok().as_deref()))
 }
 
-fn should_yield_on_refusal(consecutive: u32, enabled: bool) -> bool {
-    enabled && consecutive > 0 && consecutive % 64 == 0
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefusalAction {
+    None,
+    Yield,
+    MicroSleep,
+}
+
+fn refusal_action(consecutive: u32, enabled: bool, at_budget: bool) -> RefusalAction {
+    if !enabled || consecutive == 0 {
+        return RefusalAction::None;
+    }
+    if consecutive >= 64 && consecutive % 64 == 0 && at_budget {
+        RefusalAction::MicroSleep
+    } else if consecutive < 64 && consecutive % 16 == 0 {
+        RefusalAction::Yield
+    } else {
+        RefusalAction::None
+    }
 }
 
 thread_local! {
@@ -278,8 +294,10 @@ fn note_budget_refusal() {
         c.set(next);
         next
     });
-    if should_yield_on_refusal(n, pager_yield_enabled()) {
-        std::thread::yield_now();
+    match refusal_action(n, pager_yield_enabled(), AT_BUDGET.load(std::sync::atomic::Ordering::Relaxed)) {
+        RefusalAction::Yield => std::thread::yield_now(),
+        RefusalAction::MicroSleep => std::thread::sleep(std::time::Duration::from_micros(250)),
+        RefusalAction::None => {}
     }
 }
 
@@ -1698,10 +1716,14 @@ mod tests {
         assert!(!parse_pager_yield(Some("0")));
         assert!(!parse_pager_yield(Some("OFF")));
 
-        assert!(!should_yield_on_refusal(0, true));
-        assert!(!should_yield_on_refusal(63, true));
-        assert!(should_yield_on_refusal(64, true));
-        assert!(should_yield_on_refusal(128, true));
-        assert!(!should_yield_on_refusal(64, false));
+        assert_eq!(refusal_action(0, true, true), RefusalAction::None);
+        assert_eq!(refusal_action(15, true, true), RefusalAction::None);
+        assert_eq!(refusal_action(16, true, true), RefusalAction::Yield);
+        assert_eq!(refusal_action(32, true, true), RefusalAction::Yield);
+        assert_eq!(refusal_action(48, true, true), RefusalAction::Yield);
+        assert_eq!(refusal_action(64, true, true), RefusalAction::MicroSleep);
+        assert_eq!(refusal_action(128, true, true), RefusalAction::MicroSleep);
+        assert_eq!(refusal_action(64, true, false), RefusalAction::None);
+        assert_eq!(refusal_action(64, false, true), RefusalAction::None);
     }
 }

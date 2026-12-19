@@ -945,6 +945,9 @@ extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
         if slot.pending().load(Ordering::SeqCst) == 0 {
             slot.set_resident(entry.wanted());
             let first = slot.shown(class);
+            if first == 15 {
+                larp_hle::texevents::note_mip_shown_15("release_whole", texinfo, cur, w, class.late_view());
+            }
             if class.late_view() {
                 // 0x140121E9A
                 t.set_min_mip(slot.texture(), first);
@@ -967,7 +970,11 @@ extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
         if slot.pending().load(Ordering::SeqCst) == 0 {
             slot.set_resident(entry.wanted());
             // 0x140121DF5
-            t.slot_set_min_mip(texinfo, slot.shown(class));
+            let first = slot.shown(class);
+            if first == 15 {
+                larp_hle::texevents::note_mip_shown_15("release_inplace", texinfo, cur, w, class.late_view());
+            }
+            t.slot_set_min_mip(texinfo, first);
         }
         let at = class.first(entry.cur());
         let bytes = ((u32::from(class.offset(at)) + u32::from(class.pages(at))) << 12).wrapping_add(0xFFFF) & 0x3FFF_0000;
@@ -1091,7 +1098,11 @@ fn swap_levels(t: &At, texinfo: usize, entry: Entry) {
     // 0x1443C4D1E
     if !class.late_view() || entry.memory() == 0 {
         // 0x1443C4D8B
-        t.set_min_mip(slot.texture(), slot.shown(class));
+        let first = slot.shown(class);
+        if first == 15 {
+            larp_hle::texevents::note_mip_shown_15("swap_levels", texinfo, cur, w, class.late_view());
+        }
+        t.set_min_mip(slot.texture(), first);
     }
 }
 

@@ -3135,8 +3135,124 @@ fn lock_written(resource: crate::object::This, mode: u8, flagged: bool, wrote: b
         add(LOCK_NO_HOST, 1);
         return;
     };
+    // SAFETY: `host.texture` is a live host D3D12 resource.
+    let rdesc = unsafe { host.texture.GetDesc() };
+    note_lock_written_host(address, &rdesc, mode, flagged, wrote);
     let t = crate::resource::AtAddress { resource, placed: false, desc, host: Some(host) };
     feed(address, vec![t], Fill::Unmap, &LOCK_COUNTS, 0);
+}
+
+/// v0.8.6 release-safe atomic counters for diagnosing dynamic UI/phone/ATM
+/// black screens (`tex_miss_no_entry`, `tex_miss_other`, `tex_miss_creation`,
+/// `tex_refused_fit`, `lock_written_host`, `mip_shown_15`).
+static SCREEN_TEX_MISS_NO_ENTRY: AtomicU64 = AtomicU64::new(0);
+static SCREEN_TEX_MISS_OTHER: AtomicU64 = AtomicU64::new(0);
+static SCREEN_TEX_MISS_CREATION: AtomicU64 = AtomicU64::new(0);
+static SCREEN_TEX_REFUSED_FIT: AtomicU64 = AtomicU64::new(0);
+static SCREEN_LOCK_WRITTEN_HOST: AtomicU64 = AtomicU64::new(0);
+static SCREEN_MIP_SHOWN_15: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `(tex_miss_no_entry, tex_miss_other, tex_miss_creation,
+/// tex_refused_fit, lock_written_host, mip_shown_15)` for `session_summary.json`.
+pub(crate) fn v086_screen_diag_stats() -> (u64, u64, u64, u64, u64, u64) {
+    (
+        SCREEN_TEX_MISS_NO_ENTRY.load(Relaxed),
+        SCREEN_TEX_MISS_OTHER.load(Relaxed),
+        SCREEN_TEX_MISS_CREATION.load(Relaxed),
+        SCREEN_TEX_REFUSED_FIT.load(Relaxed),
+        SCREEN_LOCK_WRITTEN_HOST.load(Relaxed),
+        SCREEN_MIP_SHOWN_15.load(Relaxed),
+    )
+}
+
+fn trace_screen_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_TRACE_SCREEN"))
+}
+
+fn write_screen_trace(line: &str) {
+    use std::io::Write;
+    const MAX_TRACE_LINES: u64 = 500;
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    if LINES.fetch_add(1, Relaxed) >= MAX_TRACE_LINES {
+        return;
+    }
+    static FILE: OnceLock<Mutex<Option<std::io::BufWriter<std::fs::File>>>> = OnceLock::new();
+    let mutex = FILE.get_or_init(|| {
+        let dir = std::env::var("LARP_TELEMETRY_DIR").unwrap_or_else(|_| ".".to_owned());
+        let path = std::path::Path::new(&dir).join("screen_trace.log");
+        let f = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(path).ok();
+        Mutex::new(f.map(std::io::BufWriter::new))
+    });
+    if let Ok(mut guard) = mutex.lock()
+        && let Some(w) = guard.as_mut()
+    {
+        let _ = writeln!(w, "{line}");
+        let _ = w.flush();
+    }
+}
+
+fn note_lock_written_host(address: u64, desc: &D3D12_RESOURCE_DESC, mode: u8, flagged: bool, wrote: bool) {
+    SCREEN_LOCK_WRITTEN_HOST.fetch_add(1, Relaxed);
+    if trace_screen_enabled() {
+        let w = desc.Width;
+        let h = desc.Height;
+        if (128..=2048).contains(&w) && (128..=2048).contains(&h) {
+            let frame = crate::frame::current();
+            write_screen_trace(&format!(
+                "[LOCK_HOST] frame={frame} addr={address:#x} size={w}x{h} mips={} fmt={} mode={mode} flagged={flagged} wrote={wrote}",
+                desc.MipLevels, desc.Format.0
+            ));
+        }
+    }
+}
+
+pub(crate) fn note_tex_miss(miss: Miss) {
+    let reason = match miss {
+        Miss::NoEntry => {
+            SCREEN_TEX_MISS_NO_ENTRY.fetch_add(1, Relaxed);
+            "NoEntry"
+        }
+        Miss::Other => {
+            SCREEN_TEX_MISS_OTHER.fetch_add(1, Relaxed);
+            "Other"
+        }
+        Miss::Creation => {
+            SCREEN_TEX_MISS_CREATION.fetch_add(1, Relaxed);
+            "Creation"
+        }
+        Miss::NoMemory => return,
+    };
+    if trace_screen_enabled() {
+        let frame = crate::frame::current();
+        write_screen_trace(&format!("[TEX_NULL] frame={frame} reason={reason}"));
+    }
+}
+
+pub(crate) fn note_tex_refused_fit(desc: &D3D12_RESOURCE_DESC, words: &[u32; 10]) {
+    SCREEN_TEX_REFUSED_FIT.fetch_add(1, Relaxed);
+    if trace_screen_enabled() {
+        let w = desc.Width;
+        let h = desc.Height;
+        if (128..=2048).contains(&w) && (128..=2048).contains(&h) {
+            let frame = crate::frame::current();
+            write_screen_trace(&format!(
+                "[TEX_NULL] frame={frame} reason=RefusedFit size={w}x{h} mips={} fmt={} view_dim={} view_first={} view_cnt={}",
+                desc.MipLevels, desc.Format.0, words[1], words[4], words[5]
+            ));
+        }
+    }
+}
+
+/// Records `Slot::shown() == 15` (coarsest mip clamp) from `apps/larp/src/mips.rs`.
+pub fn note_mip_shown_15(site: &str, texinfo: usize, cur: u32, wanted: u32, late_view: bool) {
+    SCREEN_MIP_SHOWN_15.fetch_add(1, Relaxed);
+    if trace_screen_enabled() {
+        let frame = crate::frame::current();
+        write_screen_trace(&format!(
+            "[MIP_SHOWN_15] frame={frame} site={site} texinfo={texinfo:#x} cur={cur} wanted={wanted} late_view={late_view}"
+        ));
+    }
 }
 
 /// The host copy `host` of texture `resource`, whose contents come from the
