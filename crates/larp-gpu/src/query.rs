@@ -41,6 +41,29 @@ const HEAP_OCCLUSION: u32 = 0;
 /// samples, visible to every test.
 pub(crate) const OLD: u64 = 1 << 20;
 
+/// `LARP_OCCLUSION_VISIBLE=1`: bypasses host GPU occlusion queries so every
+/// `ResolveQueryData(OCCLUSION)` falls through to `OLD` (1 << 20 samples),
+/// avoiding `ReadBack`/query-heap overhead and preventing false-occluded
+/// culling on small 3D Scaleform screens (Smartphone / ATM) at low render scale.
+#[inline]
+fn occlusion_visible() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_OCCLUSION_VISIBLE");
+        if on {
+            tracing::info!(
+                "occlusion queries: LARP_OCCLUSION_VISIBLE=1, bypassing host occlusion queries (always visible)"
+            );
+        }
+        on
+    })
+}
+
+#[inline]
+const fn should_skip_occlusion(kind: u32, always_visible: bool) -> bool {
+    kind != OCCLUSION || always_visible
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Desc {
@@ -145,7 +168,7 @@ static FUNCTIONS: Table<24> = {
 pub(crate) fn resolved(this: This, kind: u32, first: u32, n: u32) -> Option<(Arc<Answers>, Vec<usize>)> {
     count(C_RESOLVES + type_place(kind), 1);
     count(C_RESOLVED + type_place(kind), u64::from(n));
-    if kind != OCCLUSION {
+    if should_skip_occlusion(kind, occlusion_visible()) {
         return None;
     }
     let heap = heap(this).filter(|h| h.desc.kind == HEAP_OCCLUSION)?;
@@ -420,7 +443,7 @@ fn chunk() -> Option<Chunk> {
 /// The title's `BeginQuery(heap, kind, index)` on host list `list`.
 pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: u32) {
     count(C_BEGINS + type_place(kind), 1);
-    if kind != OCCLUSION {
+    if should_skip_occlusion(kind, occlusion_visible()) {
         return;
     }
     let Some(heap) = occlusion(heap, index) else { return };
@@ -462,7 +485,7 @@ pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: 
 /// The title's `EndQuery(heap, kind, index)` on host list `list`.
 pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u32) {
     count(C_ENDS + type_place(kind), 1);
-    if kind != OCCLUSION {
+    if should_skip_occlusion(kind, occlusion_visible()) {
         return;
     }
     let Some(heap) = occlusion(heap, index) else { return };
@@ -758,5 +781,15 @@ mod close_tests {
         assert!(open.is_empty());
         assert_eq!(open.as_ptr(), allocation);
         assert_eq!(open.capacity(), capacity);
+    }
+
+    #[test]
+    fn occlusion_visible_bypass_skips_only_when_enabled_or_non_occlusion() {
+        use super::{BINARY_OCCLUSION, OCCLUSION, TIMESTAMP, should_skip_occlusion};
+        assert!(!should_skip_occlusion(OCCLUSION, false));
+        assert!(should_skip_occlusion(OCCLUSION, true));
+        assert!(should_skip_occlusion(BINARY_OCCLUSION, false));
+        assert!(should_skip_occlusion(TIMESTAMP, false));
+        assert!(should_skip_occlusion(TIMESTAMP, true));
     }
 }
