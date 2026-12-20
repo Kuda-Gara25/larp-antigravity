@@ -1,11 +1,11 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-    1-Click Helper untuk memasukkan Larp - Antigravity v0.7 ke AmericasLauncher Anda (NVIDIA & AMD).
+    1-Click Helper untuk memasukkan Larp - Antigravity v0.8 ke AmericasLauncher Anda (NVIDIA & AMD).
 .DESCRIPTION
     Menginstal paket runtime prebuilt `larp-antigravity` ke `%LOCALAPPDATA%\AmericasLauncher\sources\larp-antigravity`
     tanpa menghapus save game (`data\`) maupun shader cache (`cache\`), mendeteksi GPU (NVIDIA / AMD),
-    serta mendaftarkan runner `Larp - Antigravity (v0.7)` di `Data\runners.json` dan `config.json`.
+    serta mendaftarkan runner `Larp - Antigravity (v0.8)` di `Data\runners.json` dan `config.json`.
 #>
 param(
     [string]$SourceDir,
@@ -278,25 +278,26 @@ function New-AntigravityRunnerEntry {
         (New-EnvItem 'LARP_BARRIER_BATCH' '1' 'Deduplikasi dan coalescing enhanced barrier zero-alloc.'),
         (New-EnvItem 'LARP_PIPELINE_PACK' '1' 'Single memory-mapped pipelines.lib pack untuk loading instan.'),
         (New-EnvItem 'LARP_VRAM_GOVERNOR' '1' 'VRAM Mip Governor per-jarak agar area dekat tetap tajam tanpa spill.'),
-        (New-EnvItem 'LARP_ASYNC_COMPUTE' '1' 'Mengaktifkan hardware compute queue dengan sanitasi barrier.'),
+        (New-EnvItem 'LARP_SUBRENDER_WORKERS' '6' 'Jumlah subrender worker optimal (bebas cross-queue compute_waits).'),
+        (New-EnvItem 'LARP_ASYNC_COMPUTE' '0' 'Default aman (0) untuk mencegah error D3D12 0x80004005.'),
+        (New-EnvItem 'LARP_OCCLUSION_VISIBLE' '1' 'Mengurangi flicker/occlusion stall pada objek & UI dinamis.'),
         (New-EnvItem 'LARP_RT_BUILD_MODE' 'default' 'Mode build BVH default dengan split static/dynamic.'),
         (New-EnvItem 'LARP_RT_STATIC_FAST_TRACE' '1' 'Static BLAS -> PREFER_FAST_TRACE; dynamic TLAS/BLAS -> PREFER_FAST_BUILD.'),
-        (New-EnvItem 'LARP_RT_TLAS_FAST_TRACE' '1' 'v0.7 conditional TLAS PREFER_FAST_TRACE untuk efisiensi traversal RT.'),
         (New-EnvItem 'LARP_CLEAN_RENDER_GRID' '1' 'Snap resolusi 16:9 ke kelipatan 16 yang bersih (#1816 fix).'),
         (New-EnvItem 'LARP_RR' '0' 'DLSS Ray Reconstruction (set 1 di F10 jika ingin aktif).'),
-        (New-EnvItem 'LARP_SETTLE_AT_PRESENT' '0' 'Proteksi #2811+#2187 aktif permanen tanpa memperlambat frame.'),
+        (New-EnvItem 'LARP_SETTLE_AT_PRESENT' '1' 'Menstabilkan sinkronisasi present & memaksimalkan utilisasi GPU tanpa menambah stream refusal.'),
         (New-EnvItem 'LARP_NVIDIA_SHADOW_REPLACE' 'auto' 'Menggunakan shader bayangan teroptimasi -O3 untuk NVIDIA.'),
         (New-EnvItem 'LARP_DESCRIPTOR_STRIPES' '1' 'Hashed descriptor lock striping (#1064) untuk kota padat.'),
         (New-EnvItem 'LARP_KEEP_WORLD_LOAD' '1' 'Menahan pipeline world-load populer agar bebas hitch.'),
         (New-EnvItem 'LARP_TEXTURE_AT_CACHE' '1' 'Per-thread texture_at lookup cache (#1279).'),
         (New-EnvItem 'LARP_SHARPENING' 'off' 'Sharpening off default agar tepi malam bebas halo.'),
         (New-EnvItem 'LARP_RESOLUTION' '1080p' 'Resolusi output 1920x1080.'),
-        (New-EnvItem 'LARP_UPSCALER' 'dlss' 'Menggunakan NVIDIA DLSS.'),
+        (New-EnvItem 'LARP_UPSCALER' 'dlss' 'Menggunakan NVIDIA DLSS (Preset M Transformer Gen-2).'),
         (New-EnvItem 'LARP_UPSCALER_SCALE' 'balanced' 'DLSS Balanced 1024x576 internal (optimal untuk 8 GB VRAM).'),
         (New-EnvItem 'LARP_FRAME_GENERATION' '2x' 'DLSS Frame Generation 2x.'),
         (New-EnvItem 'LARP_FRAME_GENERATOR' 'dlss' 'Generator frame NVIDIA DLSS.'),
         (New-EnvItem 'LARP_REFLEX' 'boost' 'NVIDIA Reflex + Boost untuk respons input & kestabilan clock.'),
-        (New-EnvItem 'LARP_TEXTURE_DETAIL' '1' 'Tekstur 1 level down untuk menghindari Shared RAM spill di 8 GB VRAM.'),
+        (New-EnvItem 'LARP_TEXTURE_DETAIL' '0' 'Tekstur resolusi penuh tanpa penurunan mip (aman dengan --stream-budget 3750 & VRAM Governor).'),
         (New-EnvItem 'LARP_FG_HUDLESS' '0' 'Hemat VRAM saat Frame Generation aktif.'),
         (New-EnvItem 'LARP_PIPELINE_WAIT_MS' '8' 'Batas tunggu kompilasi per frame maksimal 8 ms.'),
         (New-EnvItem 'LARP_FRAME_RATE' '60' 'Target frame rate dasar 60 FPS.'),
@@ -324,12 +325,14 @@ function New-AntigravityRunnerEntry {
         (New-EnvItem 'LARP_BARRIER_BATCH' '1' 'Deduplikasi dan coalescing enhanced barrier zero-alloc.'),
         (New-EnvItem 'LARP_PIPELINE_PACK' '1' 'Single memory-mapped pipelines.lib pack untuk loading instan.'),
         (New-EnvItem 'LARP_VRAM_GOVERNOR' '1' 'VRAM Mip Governor per-jarak agar area dekat tetap tajam tanpa spill.'),
+        (New-EnvItem 'LARP_SUBRENDER_WORKERS' '6' 'Jumlah subrender worker optimal untuk kestabilan CPU.'),
         (New-EnvItem 'LARP_ASYNC_COMPUTE' '0' 'Default aman (0) untuk kestabilan driver AMD Radeon.'),
+        (New-EnvItem 'LARP_OCCLUSION_VISIBLE' '1' 'Mengurangi flicker/occlusion stall pada objek & UI dinamis.'),
         (New-EnvItem 'LARP_RT_BUILD_MODE' 'default' 'Mode build BVH default dengan split static/dynamic.'),
         (New-EnvItem 'LARP_RT_STATIC_FAST_TRACE' '1' 'Static BLAS -> PREFER_FAST_TRACE; dynamic TLAS/BLAS -> PREFER_FAST_BUILD.'),
         (New-EnvItem 'LARP_CLEAN_RENDER_GRID' '1' 'Snap resolusi 16:9 ke kelipatan 16 yang bersih (#1816 fix).'),
         (New-EnvItem 'LARP_RR' '0' 'DLSS Ray Reconstruction khusus NVIDIA; tetap 0 di AMD.'),
-        (New-EnvItem 'LARP_SETTLE_AT_PRESENT' '0' 'Proteksi PR #3196/#2187/#3033 aktif tanpa menurunkan FPS.'),
+        (New-EnvItem 'LARP_SETTLE_AT_PRESENT' '1' 'Menstabilkan sinkronisasi present & utilisasi GPU.'),
         (New-EnvItem 'LARP_DESCRIPTOR_STRIPES' '1' 'Hashed descriptor lock striping (#1064).'),
         (New-EnvItem 'LARP_KEEP_WORLD_LOAD' '1' 'Menahan pipeline world-load populer agar bebas hitch.'),
         (New-EnvItem 'LARP_TEXTURE_AT_CACHE' '1' 'Per-thread texture_at lookup cache (#1279).'),
@@ -339,7 +342,7 @@ function New-AntigravityRunnerEntry {
         (New-EnvItem 'LARP_UPSCALER_SCALE' 'balanced' 'FSR Balanced 1024x576 internal (optimal untuk 8 GB VRAM).'),
         (New-EnvItem 'LARP_FRAME_GENERATION' '2x' 'AMD FSR Frame Generation 2x.'),
         (New-EnvItem 'LARP_FRAME_GENERATOR' 'fsr' 'Generator frame AMD FSR.'),
-        (New-EnvItem 'LARP_TEXTURE_DETAIL' '1' 'Tekstur 1 level down untuk menghindari Shared RAM spill di 8 GB VRAM.'),
+        (New-EnvItem 'LARP_TEXTURE_DETAIL' '0' 'Tekstur resolusi penuh tanpa penurunan mip.'),
         (New-EnvItem 'LARP_FG_HUDLESS' '0' 'Hemat VRAM saat Frame Generation aktif.'),
         (New-EnvItem 'LARP_PIPELINE_WAIT_MS' '8' 'Batas tunggu kompilasi per frame maksimal 8 ms.'),
         (New-EnvItem 'LARP_FRAME_RATE' '60' 'Target frame rate dasar 60 FPS.'),
@@ -358,7 +361,7 @@ function New-AntigravityRunnerEntry {
 
     return [ordered]@{
         id = 'larp-antigravity'
-        name = 'Larp - Antigravity (v0.7)'
+        name = 'Larp - Antigravity (v0.8)'
         gitUrl = 'https://github.com/Kuda-Gara25/larp-antigravity.git'
         dependencies = @(
             [ordered]@{
@@ -370,16 +373,16 @@ function New-AntigravityRunnerEntry {
         buildCommands = @()
         exe = 'bin\larp.exe'
         launchArgs = 'run "{gameExe}" --execute'
-        notes = 'Prebuilt Larp - Antigravity v0.7 (Phases 1-3 + Waves 1-3, 8 GB VRAM stability, Foliage Quad-Mask, Two-Tier Prewarm, Conditional TLAS Fast-Trace & 2x compile speedup).'
+        notes = 'Prebuilt Larp - Antigravity v0.8 (Permanent character black-artifact & TV/Bink fixes, DLSS Preset M, cross-frame CopyMemo, progressive pager backoff, anti-thrash S3-FIFO sparse eviction, zero-spin FG pacer, 0 vram_spill & 0.045/f stream refusals).'
         recommended = [ordered]@{
             nvidia = [ordered]@{
-                summary = 'Preset optimal NVIDIA (RTX 30/40/50 8 GB+): Series S + DLSS Balanced 1080p + 2x FG + Reflex Boost + Two-Tier Prewarm & Foliage Quad-Mask.'
-                args = '--card-budget 6600 --stream-budget 2950'
+                summary = 'Preset optimal NVIDIA (RTX 30/40/50 8 GB+): Series S + DLSS Balanced Preset M + 2x FG + Reflex Boost + LARP_SETTLE_AT_PRESENT=1 + --stream-budget 3750 (0 vram_spill, 0 sparse unmaps).'
+                args = '--card-budget 7000 --stream-budget 3750'
                 env = $nvidiaEnv
             }
             amd = [ordered]@{
-                summary = 'Preset optimal AMD Radeon (RX 6000/7000/9000): Series S + FSR Balanced 1080p + FSR FG + PR #3196/#2187 amdxc64 safety & Two-Tier Prewarm.'
-                args = '--card-budget 6400 --stream-budget 2800'
+                summary = 'Preset optimal AMD Radeon (RX 6000/7000/9000): Series S + FSR Balanced 1080p + 2x FG + LARP_SETTLE_AT_PRESENT=1 + --stream-budget 3550.'
+                args = '--card-budget 6600 --stream-budget 3550'
                 env = $amdEnv
             }
         }
@@ -387,7 +390,7 @@ function New-AntigravityRunnerEntry {
 }
 
 Write-Host '==========================================================' -ForegroundColor Cyan
-Write-Host '  Tambahkan Larp - Antigravity v0.7 ke AmericasLauncher' -ForegroundColor Cyan
+Write-Host '  Tambahkan Larp - Antigravity v0.8 ke AmericasLauncher' -ForegroundColor Cyan
 Write-Host '==========================================================' -ForegroundColor Cyan
 Write-Host ''
 
@@ -414,8 +417,8 @@ if (-not (Test-Path (Join-Path $launcherDir 'Data'))) {
 }
 $existingRunners = @()
 if (Test-Path $runnersPath) {
-    if (-not (Test-Path "$runnersPath.bak-v07")) {
-        Copy-Item -LiteralPath $runnersPath -Destination "$runnersPath.bak-v07" -Force
+    if (-not (Test-Path "$runnersPath.bak-v08")) {
+        Copy-Item -LiteralPath $runnersPath -Destination "$runnersPath.bak-v08" -Force
     }
     Copy-Item -LiteralPath $runnersPath -Destination $runnersLastBak -Force
     $rawParsedRunners = Get-Content -LiteralPath $runnersPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -470,8 +473,8 @@ try {
 # 2. Perbarui %LOCALAPPDATA%\AmericasLauncher\config.json
 $cfgPath = Join-Path $AppDataLauncherDir 'config.json'
 if (Test-Path $cfgPath) {
-    if (-not (Test-Path "$cfgPath.bak-v07")) {
-        Copy-Item -LiteralPath $cfgPath -Destination "$cfgPath.bak-v07" -Force
+    if (-not (Test-Path "$cfgPath.bak-v08")) {
+        Copy-Item -LiteralPath $cfgPath -Destination "$cfgPath.bak-v08" -Force
     }
     $cfg = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
 } else {
@@ -498,7 +501,7 @@ foreach ($pair in @(
     @('SeriesS', $true),
     @('ConsoleMode', 's'),
     @('RunnerGpu', $gpuVendor),
-    @('InstalledVersions', 'v0.7.0')
+    @('InstalledVersions', 'v0.8.0')
 )) {
     $mapObj = $cfg.($pair[0])
     if ($null -eq $mapObj) {
@@ -526,4 +529,4 @@ if ($gpuVendor -eq 'nvidia') {
 }
 
 Write-Host ''
-Write-Host 'SELESAI! Silakan buka AmericasLauncher dan pilih "Larp - Antigravity (v0.7)", lalu klik Launch.' -ForegroundColor Green
+Write-Host 'SELESAI! Silakan buka AmericasLauncher dan pilih "Larp - Antigravity (v0.8)", lalu klik Launch.' -ForegroundColor Green

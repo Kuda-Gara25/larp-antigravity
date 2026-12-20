@@ -150,7 +150,28 @@
 - **Telemetry:** `Larp-Antigravity-0.7.0` (adds `"v07_wave1"`, `"v07_wave2"`, `"v07_wave3"`, `"draw_buckets"`, `"stall_breakdown"`, `"active_config"`, and expanded `"capabilities"` JSON blocks).
 - **Checkout / Rollback:**
   ```bash
-  git checkout v0.7.0
+  git checkout v0.7
+  ```
+
+### `v0.8` (Branch: `antigravity-v0.8`, Tag: `v0.8`)
+- **Base Commit:** Built atop `v0.7` (`5127c17`) with 18+ commits focused on **permanent visual/stability fixes, CPU/VRAM efficiency on 8 GB GPUs, and zero-rebuild runtime tuning**.
+- **Permanent Visual & Stability Fixes:**
+  - **Character & Accessory Black-Artifact Fix:** Eliminated flying black texture corruption on character bodies, hats, and glasses (`LARP_TEXTURE_DETAIL=0`, restored `lod_scale`/`small_cull_threshold=default`, 100 MiB UI streaming category floor, `vrs_enabled=off` no-op in `list.rs`).
+  - **TV / Bink Playback Fix:** Added `stage::changed(...)` invalidation in `Shadow::let_go_idle()` (`crates/larp-gpu/src/shadow.rs`) so recycled loose shadows never serve stale black frames to Bink video surfaces.
+  - **Permanent UAF (`0xC0000005`) & Compute-List (`0x80004005`) Hardening:** Safe `LARP_ASYNC_COMPUTE=0` default with `LARP_SUBRENDER_WORKERS=6` (`0` cross-queue `compute_waits`), `LARP_SETTLE_AT_PRESENT=1` default for clean frame pacing and maximum GPU utilization.
+  - **DLSS Preset M (Transformer Gen-2):** Default DLSS preset upgraded to `PRESET_M` (`dlss.rs`) with restored visual quality settings.
+- **CPU, Descriptor & Streaming Efficiency:**
+  - **Cross-Frame `CopyMemo` Retention (`descriptor/host.rs`, `draw.rs`):** Removed blind per-frame `CopyMemo::clear()`, widened `COPY_MEMO_SETS` (`256 → 512`), `COPY_MEMO_MAX_DELTA` (`128 → 512`), and `MEMO_SLOTS` (`64 → 256`) with dynamic bitshift and overflow/dead-weak telemetry.
+  - **Progressive Pager Backoff (`pager.rs`):** 2-stage refusal backoff (`1..15` none, `16/32/48` `yield_now()`, `>=64 && %64==0` `250 µs` sleep at budget) eliminating CPU refusal spin-loops.
+  - **Anti-Thrash Sparse Eviction (`sparse.rs`):** Tuned S3-FIFO thresholds (`IDLE_PRESSURE_US=2.0s`, `IDLE_EMERGENCY_US=1.75s`, Tier 3 `2.5s/4.5s/8.0s`, batch cap `32/48`) reducing `sparse_adaptive_unmaps` to **`0`**.
+  - **Zero-Rebuild Runtime Tuning (`pipeline/manifest.rs`):** Registered `LARP_D3D12_DEBUG`, `LARP_TRACE_SCREEN`, `LARP_KEPT_MIPS_MB`, `LARP_VRAM_GOVERNOR`, `LARP_UPSCALER_SCALE`, and `LARP_FRAME_GENERATION` in `RUNTIME_ONLY` (`52` entries) so toggling them never invalidates `pipelines.lib`.
+  - **Input & Quality of Life:** Vehicle weapon-wheel `Q → RB` fix, `0.5x` sniper scope sensitivity, zero-spin FG pacer, opt-in `LARP_TRACE_SCREEN=1` texture diagnostics (`v086_tex_diag`).
+- **Verified Live Playtest Benchmark (RTX 4060 Laptop 8 GB / i7-12650H, `DLSS Balanced Preset M + FG 2x`, `LARP_SETTLE_AT_PRESENT=1`, `--card-budget 7000 --stream-budget 3750`):**
+  - **Zero Spill & Zero Thrash:** `45,902` frames, **`0` crash**, **`0` `vram_spill`**, **`0` `sparse_adaptive_unmaps`** (`30,730` thrash saved), **`0%` Tier 3** (`peak_vram = 6,763 / 7,180 MB`, `peak_shared = 836 MB`).
+  - **Streaming & FPS Gains (`3550 → 3750` A/B):** `stream_refusals/frame` dropped **`99.90%`** (`46.70/f → 0.045/f`), `avg_fps` `19.92 → 23.11 FPS` (`+16%`), `p1_low` `11.16 → 13.43 FPS`, `p01_low` `6.71 → 9.50 FPS` (`+41.6%`), dense urban FPS `16.49 → 19.80 FPS` (`+20.1%`), `gpu_bound_pct` in dense scenes `13.7% → 66.4%`, `stutters > 50 ms` cut by `53%`.
+- **Checkout / Rollback:**
+  ```bash
+  git checkout v0.8
   ```
 
 ## Zero-Overhead Telemetry Module
@@ -168,7 +189,7 @@ Located in `crates/larp-gpu/src/telemetry.rs`, this module provides structured r
 
 ```bash
 # 1. Switch to the desired version
-git checkout v0.7.0 # or: git checkout v0.6.0 / v0.5 / v0.4 / v0.3 / v0.2 / v0.1
+git checkout v0.8 # or: git checkout v0.7 / v0.6 / v0.5 / v0.4 / v0.3 / v0.2 / v0.1
 
 # 2. Run telemetry & shader unit tests
 cargo test -p larp-gpu --lib telemetry

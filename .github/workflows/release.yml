@@ -1,0 +1,67 @@
+name: Release Windows x64
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version tag (e.g. v0.8)'
+        required: true
+        type: string
+      create_draft_release:
+        description: 'Upload artifacts to a Draft GitHub Release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-package:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        shell: pwsh
+        run: |
+          cargo test --locked -p larp-gpu --lib pager
+          cargo test --locked -p larp-gpu --lib sparse
+          cargo test --locked -p larp-gpu --lib manifest
+
+      - name: Build release binary
+        shell: pwsh
+        run: cargo build --locked --release -p larp
+
+      - name: Package clean release artifacts
+        shell: pwsh
+        run: |
+          $ver = if ("${{ inputs.version }}") { "${{ inputs.version }}" } else { "${{ github.ref_name }}" }
+          & ./tools/americaslauncher/package-release.ps1 `
+            -Version $ver `
+            -ExePath "./target/release/larp.exe" `
+            -OutDir "./dist/$ver"
+
+      - name: Upload Draft GitHub Release
+        if: inputs.create_draft_release == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $ver = "${{ inputs.version }}"
+          gh release create $ver `
+            "./dist/$ver/larp-antigravity-$ver-win64-FULL.zip" `
+            "./dist/$ver/larp-antigravity-$ver-win64-update.zip" `
+            "./dist/$ver/Add-to-AmericasLauncher.cmd" `
+            "./dist/$ver/SHA256SUMS-$ver.txt" `
+            "./dist/$ver/update.txt" `
+            --draft `
+            --title "Larp - Antigravity $ver" `
+            --generate-notes
